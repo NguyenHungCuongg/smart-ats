@@ -566,6 +566,8 @@ async def test_retry_result_guards_and_happy_path(monkeypatch: pytest.MonkeyPatc
     refreshed = _Row(
         application_id=app_id,
         full_name="Ada",
+        stage="APPLIED",
+        version=0,
         status="PENDING",
         cv_document_id=cv_id,
         current_cv_document_id=cv_id,
@@ -579,6 +581,7 @@ async def test_retry_result_guards_and_happy_path(monkeypatch: pytest.MonkeyPatc
         rubric_grades=None,
         fit_gap_report=None,
         grounding_rate=None,
+        anomalies=[],
         error_code=None,
     )
     db_ok = _FakeAsyncSession(

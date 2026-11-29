@@ -8,12 +8,24 @@ import { Badge } from "../../badge";
 import { useProgressEvents } from "../../events";
 import type { Job } from "../criteria";
 import {
+  type AnomalyFilter,
   type Claim,
+  DEFAULT_RESULT_FILTER,
+  type ResultFilter,
   type ScoreResult,
   type ScoringRun,
+  TOP_N_DEFAULT,
+  TOP_N_MAX,
+  TOP_N_MIN,
   type TimelineEntry,
+  buildShortlistPayload,
+  filterResults,
+  hasActiveFilter,
   newestOnly,
+  parseTopN,
   scoreBlocker,
+  shortlistError,
+  suggestTopN,
 } from "../scoring";
 
 const START_ERRORS: Record<number, "budgetExceeded" | "notEligible" | "unpricedModel"> = {
@@ -35,27 +47,52 @@ const RESULT_ERRORS = [
   "LLM_UNAVAILABLE",
 ] as const;
 
-/** Start a Scoring Run of the Job and show the Fit-Gap Report of each Application (FR-A1.3). */
+type ShortlistStatus =
+  { kind: "success"; count: number } | { kind: "emptyTopN" } | { kind: "error"; status: number };
+
+const SCORE_FILTER_FIELDS = [
+  ["minTotal", "filterMinTotal"],
+  ["minTechnical", "filterMinTechnical"],
+  ["minSoftSkills", "filterMinSoftSkills"],
+  ["minExperience", "filterMinExperience"],
+  ["minCoverage", "filterMinCoverage"],
+] as const;
+
+/** Start a Scoring Run of the Job, filter its ranked results, and confirm a Shortlist (FR-A1.3, FR-A1.4). */
 export function Scoring({
   job,
   editable,
   applications,
+  syncVersion = 0,
   onActivity,
+  onStageChanged,
+  initialRun = null,
 }: {
   job: Job;
-  /** Whether a run may start: not for a Reviewer, nor on an archived Job. */
+  /** Whether a run may start or candidates may be shortlisted: not for a Reviewer, nor on an archived Job. */
   editable: boolean;
   applications: number;
+  /** Bumped by sibling sections (e.g. Kanban Board moves) to refresh Stages and versions. */
+  syncVersion?: number;
   /** Told whenever starting or retrying scoring should refresh Activity Timelines on the page. */
   onActivity?: () => void;
+  /** Told whenever confirming a Shortlist should refresh Kanban Board and Activity Timelines. */
+  onStageChanged?: () => void;
+  /** Initial Scoring Run for tests; runtime loads the latest run from the API. */
+  initialRun?: ScoringRun | null;
 }) {
   const t = useTranslations("scoring");
   const locale = useLocale();
-  const [run, setRun] = useState<ScoringRun | null>(null);
+  const [run, setRun] = useState<ScoringRun | null>(initialRun);
   // The run shown: set by a start before its first load, so its events are not dropped.
-  const [runId, setRunId] = useState<string | null>(null);
+  const [runId, setRunId] = useState<string | null>(initialRun?.id ?? null);
   const [retryingAppId, setRetryingAppId] = useState<string | null>(null);
   const [retryError, setRetryError] = useState<number | null>(null);
+  const [filter, setFilter] = useState<ResultFilter>(DEFAULT_RESULT_FILTER);
+  const [topNInput, setTopNInput] = useState(String(TOP_N_DEFAULT));
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [shortlisting, setShortlisting] = useState(false);
+  const [shortlistStatus, setShortlistStatus] = useState<ShortlistStatus | null>(null);
   // Bumped to reload the run.
   const [version, setVersion] = useState(0);
   const [pending, setPending] = useState(false);
@@ -68,12 +105,23 @@ export function Scoring({
       if (!latest) return; // 404: never scored
       setRun(latest);
       setRunId(latest.id);
+      const scoredIds = new Set(
+        latest.results.filter((r) => r.status === "SCORED").map((r) => r.application_id),
+      );
+      setSelected((current) => {
+        if (current.size === 0) return current;
+        const next = new Set<string>();
+        for (const id of current) {
+          if (scoredIds.has(id)) next.add(id);
+        }
+        return next;
+      });
     }),
   );
 
   useEffect(() => {
     load(apiFetch(`/api/jobs/${job.id}/scoring-runs/latest`).then((r) => (r.ok ? r.json() : null)));
-  }, [job.id, version, load]);
+  }, [job.id, version, syncVersion, load]);
   useProgressEvents(
     "scoring.result",
     (data) => {
@@ -94,6 +142,8 @@ export function Scoring({
     if (response.status === 401) return window.location.replace("/login");
     if (response.ok) {
       setRefused(null);
+      setSelected(new Set());
+      setShortlistStatus(null);
       setRunId((await response.json()).run_id);
       onActivity?.();
     } else {
@@ -118,6 +168,59 @@ export function Scoring({
       onActivity?.();
     } else {
       setRetryError(response.status);
+    }
+  }
+
+  function toggleSelect(applicationId: string) {
+    setShortlistStatus(null);
+    setSelected((current) => {
+      const next = new Set(current);
+      if (!next.delete(applicationId)) next.add(applicationId);
+      return next;
+    });
+  }
+
+  const allResults = run?.results ?? [];
+  const filteredResults = filterResults(allResults, filter);
+  const topN = parseTopN(topNInput);
+  const shortlistPayload = buildShortlistPayload(filteredResults, selected);
+  const selectedCount = shortlistPayload.applications.length;
+
+  const ranks = new Map<string, number>();
+  let nextRank = 1;
+  for (const result of allResults) {
+    if (result.status === "SCORED") {
+      ranks.set(result.application_id, nextRank++);
+    }
+  }
+
+  function onSuggestTopN() {
+    const suggested = suggestTopN(filteredResults, topN);
+    setSelected(new Set(suggested));
+    setShortlistStatus(suggested.length === 0 ? { kind: "emptyTopN" } : null);
+  }
+
+  async function onConfirmShortlist() {
+    if (!run || shortlistPayload.applications.length === 0) return;
+    setShortlisting(true);
+    const response = await apiFetch(`/api/jobs/${job.id}/applications/stage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(shortlistPayload),
+    });
+    setShortlisting(false);
+    if (response.status === 401) return window.location.replace("/login");
+    if (response.ok) {
+      setSelected(new Set());
+      setShortlistStatus({ kind: "success", count: shortlistPayload.applications.length });
+      setVersion((v) => v + 1);
+      onStageChanged?.();
+    } else {
+      setShortlistStatus({ kind: "error", status: response.status });
+      if (response.status === 409) {
+        setVersion((v) => v + 1);
+        onStageChanged?.();
+      }
     }
   }
 
@@ -158,10 +261,128 @@ export function Scoring({
       {retryError !== null && (
         <p role="alert">{t(retryError === 402 ? "budgetExceeded" : "retryResultFailed")}</p>
       )}
-      {run?.results.map((result) => (
+      {run && allResults.length > 0 && (
+        <div
+          role="region"
+          aria-label={t("filterTitle")}
+          className="flex flex-col gap-3 rounded-xl border border-hairline-cloud bg-surface-canvas-light p-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold tracking-[0.2px] uppercase">{t("filterTitle")}</h3>
+            <div className="flex items-center gap-3 text-sm">
+              <span>
+                {t("showingCount", { shown: filteredResults.length, total: allResults.length })}
+              </span>
+              {hasActiveFilter(filter) && (
+                <button
+                  type="button"
+                  onClick={() => setFilter(DEFAULT_RESULT_FILTER)}
+                  className="font-medium underline"
+                >
+                  {t("resetFilters")}
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {SCORE_FILTER_FIELDS.map(([field, labelKey]) => (
+              <label key={field} className="flex flex-col gap-1 text-sm font-medium">
+                {t(labelKey)}
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={filter[field]}
+                  onChange={(e) => setFilter({ ...filter, [field]: e.target.value })}
+                  className="text-input"
+                />
+              </label>
+            ))}
+            <label className="flex flex-col gap-1 text-sm font-medium">
+              {t("filterAnomalies")}
+              <select
+                value={filter.anomalies}
+                onChange={(e) =>
+                  setFilter({ ...filter, anomalies: e.target.value as AnomalyFilter })
+                }
+                className="text-input"
+              >
+                <option value="all">{t("anomaliesAll")}</option>
+                <option value="none">{t("anomaliesNone")}</option>
+                <option value="with">{t("anomaliesWith")}</option>
+              </select>
+            </label>
+          </div>
+        </div>
+      )}
+      {editable && run && allResults.length > 0 && (
+        <div className="flex flex-col gap-3 rounded-xl border border-hairline-cloud bg-surface-canvas-light p-4">
+          <div className="flex flex-wrap items-end gap-3">
+            <label className="flex w-28 flex-col gap-1 text-sm font-medium">
+              {t("topNLabel")}
+              <input
+                type="number"
+                min={TOP_N_MIN}
+                max={TOP_N_MAX}
+                value={topNInput}
+                onChange={(e) => setTopNInput(e.target.value)}
+                className="text-input"
+              />
+            </label>
+            <button type="button" onClick={onSuggestTopN} className="button-outline">
+              {t("selectTopN", { count: topN })}
+            </button>
+            <button
+              type="button"
+              onClick={onConfirmShortlist}
+              disabled={shortlisting || selectedCount === 0}
+              className="button-outline"
+            >
+              {selectedCount > 0
+                ? t("confirmShortlistCount", { count: selectedCount })
+                : t("confirmShortlist")}
+            </button>
+            {selectedCount > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelected(new Set());
+                  setShortlistStatus(null);
+                }}
+                className="font-medium underline"
+              >
+                {t("clearSelection")}
+              </button>
+            )}
+          </div>
+          {shortlistStatus?.kind === "success" && (
+            <p role="status" className="text-sm">
+              {t("shortlistedSuccess", { count: shortlistStatus.count })}
+            </p>
+          )}
+          {shortlistStatus?.kind === "emptyTopN" && (
+            <p role="status" className="text-sm">
+              {t("noTopNCandidates")}
+            </p>
+          )}
+          {shortlistStatus?.kind === "error" && (
+            <p role="alert" className="text-sm">
+              {shortlistError(t, shortlistStatus.status)}
+            </p>
+          )}
+        </div>
+      )}
+      {run && allResults.length > 0 && filteredResults.length === 0 && (
+        <p className="text-sm">{t("noFilterMatches")}</p>
+      )}
+      {filteredResults.map((result) => (
         <Result
           key={result.application_id}
           result={result}
+          rank={ranks.get(result.application_id)}
+          selectable={editable && result.status === "SCORED"}
+          selected={selected.has(result.application_id)}
+          onToggleSelect={() => toggleSelect(result.application_id)}
           retrying={retryingAppId === result.application_id}
           onRetry={editable ? () => onRetryResult(result.application_id) : undefined}
         />
@@ -178,26 +399,65 @@ const REPORT_PARTS = [
 
 export function Result({
   result,
+  rank,
+  selectable = false,
+  selected = false,
+  onToggleSelect,
   retrying = false,
   onRetry,
 }: {
   result: ScoreResult;
+  rank?: number;
+  selectable?: boolean;
+  selected?: boolean;
+  onToggleSelect?: () => void;
   retrying?: boolean;
   onRetry?: () => void;
 }) {
   const t = useTranslations("scoring");
+  const pipelineT = useTranslations("pipeline");
   const locale = useLocale();
+  const name = result.full_name ?? t("candidate");
   const resultError = RESULT_ERRORS.find((code) => code === result.error_code);
   const rubric = result.rubric_grades;
   const report = result.fit_gap_report;
   const detail = result.must_have_detail;
   const timeline = result.experience_detail;
   return (
-    <article className="flex flex-col gap-4 rounded-xl border border-hairline-cloud bg-surface-canvas-light p-6">
+    <article
+      className={`flex flex-col gap-4 rounded-xl border bg-surface-canvas-light p-6 ${
+        selected ? "border-ink-deep" : "border-hairline-cloud"
+      }`}
+    >
       <header className="flex flex-wrap items-center gap-3">
-        <h3 className="text-xl font-semibold">{result.full_name ?? t("candidate")}</h3>
+        {selectable && (
+          <input
+            type="checkbox"
+            aria-label={t("selectCandidate", { name })}
+            checked={selected}
+            onChange={onToggleSelect}
+          />
+        )}
+        {rank !== undefined && (
+          <span className="font-mono text-sm font-semibold">{t("rank", { rank })}</span>
+        )}
+        <h3 className="text-xl font-semibold">{name}</h3>
+        <Badge>{pipelineT(`stage.${result.stage}`)}</Badge>
+        {result.anomalies.length > 0 && (
+          <Badge>{t("anomaliesBadge", { count: result.anomalies.length })}</Badge>
+        )}
         {result.cv_document_id !== result.current_cv_document_id && <Badge>{t("cvChanged")}</Badge>}
       </header>
+      {result.anomalies.length > 0 && (
+        <div className="flex flex-col gap-1 border-l-4 border-accent-pink pl-3 text-sm">
+          <p className="font-semibold">{t("anomaliesTitle")}</p>
+          <ul className="list-disc space-y-1 pl-5">
+            {result.anomalies.map((anomaly, i) => (
+              <li key={i}>{anomaly}</li>
+            ))}
+          </ul>
+        </div>
+      )}
       {result.status === "PENDING" && <p role="status">{t("scoringOne")}</p>}
       {result.status === "FAILED" && (
         <div className="flex flex-wrap items-center gap-3">
@@ -207,7 +467,7 @@ export function Result({
               type="button"
               disabled={retrying}
               onClick={onRetry}
-              aria-label={t("retryResultCandidate", { name: result.full_name ?? t("candidate") })}
+              aria-label={t("retryResultCandidate", { name })}
               className="ml-auto button-outline"
             >
               {t("retryResult")}

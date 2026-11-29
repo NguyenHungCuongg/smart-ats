@@ -1,7 +1,9 @@
-// A Job's latest Scoring Run as the API sends it, and when a new one may start (FR-A1.3).
+// A Job's latest Scoring Run as the API sends it, ranking filters and Shortlist selection
+// (FR-A1.3, FR-A1.4).
 
 import type { Translator } from "../../i18n/messages";
 import type { Job, Weights } from "./criteria";
+import { type Stage, ask, targets } from "./pipeline";
 
 /** One Fit-Gap Report item or rubric reason; `grounded` is false when no Evidence is left. */
 export type Claim = { text?: string; reason?: string; evidence: string[]; grounded: boolean };
@@ -28,6 +30,8 @@ export type TimelineEntry = {
 export type ScoreResult = {
   application_id: string;
   full_name: string | null;
+  stage: Stage;
+  version: number;
   status: "PENDING" | "SCORED" | "FAILED";
   /** The CV scored, and the Application's CV now. */
   cv_document_id: string;
@@ -49,6 +53,7 @@ export type ScoreResult = {
   } | null;
   rubric_grades: Record<Axis, Claim & { grade: number }> | null;
   fit_gap_report: Record<"strengths" | "gaps" | "recommendations", Claim[]> | null;
+  anomalies: string[];
   error_code: string | null;
 };
 
@@ -63,6 +68,141 @@ export type ScoringRun = {
   completed_at: string | null;
   results: ScoreResult[];
 };
+
+export type AnomalyFilter = "all" | "none" | "with";
+
+export type ResultFilter = {
+  minTotal: string;
+  minTechnical: string;
+  minSoftSkills: string;
+  minExperience: string;
+  /** 0–100 (%). */
+  minCoverage: string;
+  anomalies: AnomalyFilter;
+};
+
+export const DEFAULT_RESULT_FILTER: ResultFilter = {
+  minTotal: "",
+  minTechnical: "",
+  minSoftSkills: "",
+  minExperience: "",
+  minCoverage: "",
+  anomalies: "all",
+};
+
+export const TOP_N_MIN = 1;
+export const TOP_N_MAX = 50;
+export const TOP_N_DEFAULT = 5;
+
+function parseMin(raw: string): number | null {
+  if (raw.trim() === "") return null;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/** True when any filter criterion differs from the default unfiltered view. */
+export function hasActiveFilter(filter: ResultFilter): boolean {
+  return (
+    filter.minTotal.trim() !== "" ||
+    filter.minTechnical.trim() !== "" ||
+    filter.minSoftSkills.trim() !== "" ||
+    filter.minExperience.trim() !== "" ||
+    filter.minCoverage.trim() !== "" ||
+    filter.anomalies !== "all"
+  );
+}
+
+/** Filter ranked Score Results by min Total/axis scores, min Must-have Coverage (%) and anomalies. */
+export function filterResults(results: ScoreResult[], filter: ResultFilter): ScoreResult[] {
+  const minTotal = parseMin(filter.minTotal);
+  const minTechnical = parseMin(filter.minTechnical);
+  const minSoftSkills = parseMin(filter.minSoftSkills);
+  const minExperience = parseMin(filter.minExperience);
+  const minCoverage = parseMin(filter.minCoverage);
+
+  return results.filter((result) => {
+    if (minTotal !== null && (result.total_score === null || result.total_score < minTotal)) {
+      return false;
+    }
+    if (
+      minTechnical !== null &&
+      (result.technical_score === null || result.technical_score < minTechnical)
+    ) {
+      return false;
+    }
+    if (
+      minSoftSkills !== null &&
+      (result.soft_skills_score === null || result.soft_skills_score < minSoftSkills)
+    ) {
+      return false;
+    }
+    if (
+      minExperience !== null &&
+      (result.experience_score === null || result.experience_score < minExperience)
+    ) {
+      return false;
+    }
+    if (
+      minCoverage !== null &&
+      (result.must_have_coverage === null || result.must_have_coverage * 100 + 1e-9 < minCoverage)
+    ) {
+      return false;
+    }
+    if (filter.anomalies === "none" && result.anomalies.length > 0) return false;
+    if (filter.anomalies === "with" && result.anomalies.length === 0) return false;
+    return true;
+  });
+}
+
+/** Clamp the Top N input to an integer in [1, 50], defaulting to 5 when invalid. */
+export function clampTopN(value: number): number {
+  if (!Number.isFinite(value)) return TOP_N_DEFAULT;
+  return Math.min(TOP_N_MAX, Math.max(TOP_N_MIN, Math.trunc(value)));
+}
+
+/** Parse a Top N text input, falling back to 5 when blank or invalid. */
+export function parseTopN(raw: string): number {
+  if (raw.trim() === "") return TOP_N_DEFAULT;
+  return clampTopN(Number(raw));
+}
+
+/** Whether a Score Result is SCORED and can move directly to SHORTLISTED in bulk. */
+export function canShortlist(result: Pick<ScoreResult, "status" | "stage">): boolean {
+  return (
+    result.status === "SCORED" &&
+    targets(result.stage).includes("SHORTLISTED") &&
+    ask(result.stage, "SHORTLISTED") !== "reopen"
+  );
+}
+
+/** Pick up to N SCORED Applications from the filtered ranking eligible to move to SHORTLISTED. */
+export function suggestTopN(results: ScoreResult[], limit: number = TOP_N_DEFAULT): string[] {
+  const count = clampTopN(limit);
+  return results
+    .filter(canShortlist)
+    .slice(0, count)
+    .map((result) => result.application_id);
+}
+
+/** Payload for POST /api/jobs/{job_id}/applications/stage to Shortlist selected SCORED results. */
+export function buildShortlistPayload(
+  results: ScoreResult[],
+  selectedIds: ReadonlySet<string>,
+): { applications: { id: string; version: number }[]; to_stage: "SHORTLISTED" } {
+  return {
+    applications: results
+      .filter((r) => r.status === "SCORED" && selectedIds.has(r.application_id))
+      .map((r) => ({ id: r.application_id, version: r.version })),
+    to_stage: "SHORTLISTED",
+  };
+}
+
+/** Localized error message when confirming a Shortlist fails. */
+export function shortlistError(t: Translator<"scoring">, status: number): string {
+  if (status === 409) return t("shortlistConflict");
+  if (status === 422) return t("shortlistReopenRequired");
+  return t("shortlistFailed");
+}
 
 /** Why the Job cannot be scored now, or null when it can. */
 export function scoreBlocker(
