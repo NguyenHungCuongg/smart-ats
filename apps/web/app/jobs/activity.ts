@@ -23,13 +23,16 @@ export type JobActivityAction =
   | "job.reviewers_changed"
   | "job.cvs_uploaded"
   | "job.cv_parse_retried"
-  | "job.scoring_run_started";
+  | "job.scoring_run_started"
+  | "job.interview_questions_requested";
 
 export type ApplicationActivityAction =
   | "application.created"
   | "application.stage_changed"
   | "application.score_retried"
   | "application.scored"
+  | "application.interview_questions_generated"
+  | "application.interview_questions_retried"
   | "application.email_sent"
   | "application.email_failed";
 
@@ -177,6 +180,10 @@ export function formatActivity(
       const count = Number(entry.after?.application_count ?? 0);
       return t("job.scoringRunStarted", { actor, count });
     }
+    case "job.interview_questions_requested": {
+      const count = Number(entry.after?.application_count ?? 0);
+      return t("job.interviewQuestionsRequested", { actor, count });
+    }
     case "application.created": {
       const sourceKey = String(entry.after?.source ?? "UPLOAD") as Source;
       const stageKey = String(entry.after?.stage ?? "APPLIED") as Stage;
@@ -205,6 +212,16 @@ export function formatActivity(
       }
       const error = String(entry.after?.error_code ?? "SCORING_FAILED");
       return t("application.scoredFailed", { actor, error });
+    }
+    case "application.interview_questions_retried":
+      return t("application.interviewQuestionsRetried", { actor });
+    case "application.interview_questions_generated": {
+      if (entry.after?.status === "SUCCEEDED") {
+        const count = Number(entry.after?.question_count ?? 0);
+        return t("application.interviewQuestionsGenerated", { actor, count });
+      }
+      const error = String(entry.after?.error_code ?? "QUESTION_GEN_FAILED");
+      return t("application.interviewQuestionsFailed", { actor, error });
     }
     case "application.email_sent":
     case "application.email_failed": {

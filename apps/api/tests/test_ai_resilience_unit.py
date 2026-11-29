@@ -613,6 +613,10 @@ def test_retry_routes_use_job_writer_and_recruiter_rbac() -> None:
             scoring_runs.router,
             "/api/jobs/{job_id}/scoring-runs/{run_id}/results/{application_id}/retry",
         ),
+        (
+            scoring_runs.router,
+            "/api/jobs/{job_id}/scoring-runs/{run_id}/results/{application_id}/interview-questions/retry",
+        ),
     ]
     for router_obj, path in expected:
         route = next(r for r in router_obj.routes if isinstance(r, APIRoute) and r.path == path)

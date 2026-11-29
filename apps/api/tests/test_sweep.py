@@ -52,6 +52,7 @@ def enqueued(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, tuple[str, ...]
         jobs.parse,
         uploads.parse_cv,
         scoring_runs.score_application,
+        scoring_runs.generate_interview_questions,
         emails.send_email,
         sweep.tenant,
     ):
@@ -291,3 +292,111 @@ def test_active_tenant_ids_is_the_only_way_for_ats_app_to_list_tenants() -> None
             )
         ).one()
     assert tuple(grants) == (True, "ats_owner", True, False)
+
+
+async def _stuck_interview_questions(
+    client: AsyncClient,
+    objects: dict[str, bytes],
+    enqueued: list[tuple[str, tuple[str, ...]]],
+    *,
+    attempts: int = 1,
+) -> tuple[User, str, str, str, str]:
+    """A SCORED result whose interview_question_sets row was enqueued and then lost."""
+    user = make_user()
+    job_id = make_confirmed_job(user, objects)
+    application = add_application(user, objects, job_id)
+    run_id = (await client.post(f"/api/jobs/{job_id}/scoring-runs", headers=user.headers)).json()[
+        "run_id"
+    ]
+    with tenant_session(user.tenant_id) as session:
+        score_result_id = str(
+            session.execute(
+                text(
+                    "UPDATE score_results SET status = 'SCORED', total_score = 80,"
+                    '  fit_gap_report = \'{"strengths":[],"gaps":[],"recommendations":[]}\''
+                    " WHERE scoring_run_id = :run_id RETURNING id"
+                ),
+                {"run_id": run_id},
+            ).scalar_one()
+        )
+    resp = await client.post(
+        f"/api/jobs/{job_id}/scoring-runs/{run_id}/interview-questions",
+        headers=user.headers,
+        json={"application_ids": [application["id"]]},
+    )
+    assert resp.status_code == 202
+    enqueued.clear()
+    with tenant_session(user.tenant_id) as session:
+        session.execute(
+            text(
+                "UPDATE interview_question_sets"
+                " SET enqueued_at = enqueued_at - interval '11 minutes', attempts = :attempts"
+            ),
+            {"attempts": attempts},
+        )
+    return user, job_id, run_id, application["id"], score_result_id
+
+
+async def test_stuck_interview_questions_redelivered_and_failed_as_stuck_then_retryable(
+    client: AsyncClient,
+    objects: dict[str, bytes],
+    enqueued: list[tuple[str, tuple[str, ...]]],
+) -> None:
+    user, job_id, run_id, app_id, score_result_id = await _stuck_interview_questions(
+        client, objects, enqueued
+    )
+
+    # Row held locked by a running worker is skipped.
+    with tenant_session(user.tenant_id) as worker:
+        worker.execute(text("SELECT 1 FROM interview_question_sets FOR UPDATE"))
+        sweep_tenant(user)
+    assert enqueued == []
+
+    # Unlocked stuck row is enqueued again exactly once.
+    sweep_tenant(user)
+    sweep_tenant(user)
+    assert enqueued == [
+        ("scoring_runs.generate_interview_questions", (str(user.tenant_id), score_result_id))
+    ]
+    enqueued.clear()
+
+    # Past MAX_ATTEMPTS -> FAILED with STUCK, Audit Log recorded, manual retry allowed.
+    with tenant_session(user.tenant_id) as session:
+        session.execute(
+            text(
+                "UPDATE interview_question_sets"
+                " SET enqueued_at = now() - interval '11 minutes', attempts = :attempts"
+            ),
+            {"attempts": sweep.MAX_ATTEMPTS},
+        )
+    sweep_tenant(user)
+    assert enqueued == []
+
+    [result] = (
+        await client.get(f"/api/jobs/{job_id}/scoring-runs/latest", headers=user.headers)
+    ).json()["results"]
+    assert (
+        result["interview_questions"]["status"],
+        result["interview_questions"]["error_code"],
+    ) == ("FAILED", "STUCK")
+
+    tl = (await client.get(f"/api/applications/{app_id}/timeline", headers=user.headers)).json()[
+        "items"
+    ]
+    assert tl[0]["action"] == "application.interview_questions_generated"
+    assert tl[0]["after"] == {
+        "scoring_run_id": run_id,
+        "status": "FAILED",
+        "error_code": "STUCK",
+    }
+
+    # STUCK interview_question_sets row can be manually retried.
+    retried = await client.post(
+        f"/api/jobs/{job_id}/scoring-runs/{run_id}/results/{app_id}/interview-questions/retry",
+        headers=user.headers,
+    )
+    assert retried.status_code == 202
+    assert retried.json()["interview_questions"]["status"] == "PENDING"
+    assert enqueued == [
+        ("scoring_runs.generate_interview_questions", (str(user.tenant_id), score_result_id))
+    ]

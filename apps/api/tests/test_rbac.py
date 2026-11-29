@@ -28,7 +28,12 @@ def objects(monkeypatch: pytest.MonkeyPatch) -> dict[str, bytes]:
     stored: dict[str, bytes] = {}
     monkeypatch.setattr(storage, "put", lambda key, data: stored.__setitem__(key, data))
     monkeypatch.setattr(storage, "get", lambda key: stored[key])
-    for task in (jobs.parse, uploads.parse_cv, scoring_runs.score_application):
+    for task in (
+        jobs.parse,
+        uploads.parse_cv,
+        scoring_runs.score_application,
+        scoring_runs.generate_interview_questions,
+    ):
         monkeypatch.setattr(task, "delay", lambda *args: None)
     monkeypatch.setenv("LLM_REASONING_MODEL", MODEL)
     monkeypatch.setitem(pricing.PRICES, MODEL, pricing.Price(Decimal(1), Decimal(1), Decimal(1)))
@@ -236,6 +241,39 @@ async def application_timeline_first(client: AsyncClient, user: User, job_id: st
     return await client.get(f"/api/applications/{application['id']}/timeline", headers=user.headers)
 
 
+def _latest_score_result(user: User, job_id: str) -> dict[str, Any]:
+    [row] = query(
+        user,
+        "SELECT s.scoring_run_id, s.application_id FROM score_results s"
+        " JOIN scoring_runs r ON r.id = s.scoring_run_id"
+        " WHERE r.job_id = :job_id ORDER BY r.created_at DESC LIMIT 1",
+        job_id=job_id,
+    )
+    return row
+
+
+async def request_interview_questions_first(
+    client: AsyncClient, user: User, job_id: str
+) -> Response:
+    """Request interview questions for the first Application of the Job's latest Scoring Run."""
+    row = _latest_score_result(user, job_id)
+    return await client.post(
+        f"/api/jobs/{job_id}/scoring-runs/{row['scoring_run_id']}/interview-questions",
+        headers=user.headers,
+        json={"application_ids": [str(row["application_id"])]},
+    )
+
+
+async def retry_interview_questions_first(client: AsyncClient, user: User, job_id: str) -> Response:
+    """Retry interview questions for the first Application of the Job's latest Scoring Run."""
+    row = _latest_score_result(user, job_id)
+    return await client.post(
+        f"/api/jobs/{job_id}/scoring-runs/{row['scoring_run_id']}"
+        f"/results/{row['application_id']}/interview-questions/retry",
+        headers=user.headers,
+    )
+
+
 EVERYONE = ("COMPANY_ADMIN", "RECRUITER", "REVIEWER")
 MATRIX: list[tuple[str, dict[str, str], list[Probe] | str]] = [
     ("Quản lý Tenant, gói, AI Budget nền tảng", dict.fromkeys(EVERYONE, DENIED), "FR-C1.4"),
@@ -319,8 +357,24 @@ MATRIX: list[tuple[str, dict[str, str], list[Probe] | str]] = [
         {"REVIEWER": HIDDEN},
         [call("GET", "/api/jobs/{job}/applications")],
     ),
-    ("Chốt Shortlist, sinh câu hỏi phỏng vấn (FR-A1.4)", {"REVIEWER": DENIED}, "FR-A1.4"),
-    ("Xem câu hỏi phỏng vấn", {"REVIEWER": ASSIGNED}, "FR-A1.4"),
+    (
+        "Chốt Shortlist, sinh câu hỏi phỏng vấn (FR-A1.4)",
+        {"REVIEWER": DENIED},
+        [
+            call(
+                "POST",
+                "/api/jobs/{job}/applications/stage",
+                json={"applications": [], "to_stage": "SHORTLISTED"},
+            ),
+            request_interview_questions_first,
+            retry_interview_questions_first,
+        ],
+    ),
+    (
+        "Xem câu hỏi phỏng vấn",
+        {"REVIEWER": ASSIGNED},
+        [call("GET", "/api/jobs/{job}/scoring-runs/latest")],
+    ),
     ("Xuất PDF (FR-A1.5)", {"REVIEWER": DENIED}, "FR-A1.5"),
     ("Soạn & gửi Email (FR-A2.1)", {"REVIEWER": DENIED}, "FR-A2.1"),
     ("Comment & Interview Score (FR-A2.2)", {"REVIEWER": ASSIGNED}, "FR-A2.2"),
@@ -413,3 +467,59 @@ async def test_other_tenants_job_reviewers_are_not_found(
     assert response.status_code == 404
     await assign(client, recruiter, job, reviewer)
     assert (await list_jobs(client, make_user("REVIEWER", other.tenant_id))) == []
+
+
+async def test_assigned_reviewer_reads_interview_questions_and_unassigned_gets_404(
+    client: AsyncClient, recruiter: User, reviewer: User, objects: dict[str, bytes]
+) -> None:
+    import json
+
+    assigned = make_job(recruiter, objects)
+    unassigned = make_job(recruiter, objects)
+    for job_id in (assigned, unassigned):
+        add_application(recruiter, objects, job_id)
+        run_id = (
+            await client.post(f"/api/jobs/{job_id}/scoring-runs", headers=recruiter.headers)
+        ).json()["run_id"]
+        [sr] = query(
+            recruiter,
+            "UPDATE score_results SET status = 'SCORED', total_score = 85"
+            " WHERE scoring_run_id = :run_id RETURNING id",
+            run_id=run_id,
+        )
+        query(
+            recruiter,
+            "INSERT INTO interview_question_sets (tenant_id, score_result_id, status, questions,"
+            "  model, prompt_version, attempts, enqueued_at, created_by)"
+            " VALUES (:tid, :sr_id, 'SUCCEEDED', CAST(:questions AS jsonb), :model, 'v1', 1,"
+            "  now(), :uid) RETURNING id",
+            tid=recruiter.tenant_id,
+            sr_id=sr["id"],
+            questions=json.dumps(
+                [
+                    {
+                        "target_type": "GAP",
+                        "target_text": "Thiếu PostgreSQL",
+                        "question": "Hãy kể về một lần bạn học CSDL mới?",
+                        "purpose": "Đánh giá tự học.",
+                        "follow_up": "Bạn tối ưu ra sao?",
+                        "good_answer_signals": "Có ví dụ cụ thể.",
+                    }
+                ]
+            ),
+            model=MODEL,
+            uid=recruiter.id,
+        )
+    await assign(client, recruiter, assigned, reviewer)
+
+    ok = await client.get(f"/api/jobs/{assigned}/scoring-runs/latest", headers=reviewer.headers)
+    assert ok.status_code == 200
+    [result] = ok.json()["results"]
+    assert result["interview_questions"]["status"] == "SUCCEEDED"
+    assert len(result["interview_questions"]["questions"]) == 1
+    assert {"email", "phone"}.isdisjoint(result)
+
+    missing = await client.get(
+        f"/api/jobs/{unassigned}/scoring-runs/latest", headers=reviewer.headers
+    )
+    assert missing.status_code == 404

@@ -5,11 +5,16 @@ import type { Locale } from "../../i18n/locale";
 import { CATALOGS } from "../../i18n/messages";
 import {
   DEFAULT_RESULT_FILTER,
+  MAX_INTERVIEW_QUESTION_APPLICATIONS,
   type ScoreResult,
+  buildInterviewQuestionsPayload,
   buildShortlistPayload,
+  canRetryInterviewQuestions,
   canShortlist,
   clampTopN,
   filterResults,
+  interviewQuestionsError,
+  interviewQuestionsSelectionError,
   newestOnly,
   parseTopN,
   scoreBlocker,
@@ -42,6 +47,7 @@ function makeResult(overrides: Partial<ScoreResult> = {}): ScoreResult {
     fit_gap_report: null,
     anomalies: [],
     error_code: null,
+    interview_questions: null,
     ...overrides,
   };
 }
@@ -237,4 +243,79 @@ test("buildShortlistPayload preserves ranked order with version and shortlistErr
   expect(shortlistError(t("en"), 409)).toBe(CATALOGS.en.scoring.shortlistConflict);
   expect(shortlistError(t("vi"), 422)).toBe(CATALOGS.vi.scoring.shortlistReopenRequired);
   expect(shortlistError(t("en"), 500)).toBe(CATALOGS.en.scoring.shortlistFailed);
+});
+
+test("interview question batch selection enforces 20-candidate limit, pending guard, and retry rules", () => {
+  const twentyOne = Array.from({ length: 21 }, (_, i) =>
+    makeResult({ application_id: `app-${i + 1}` }),
+  );
+  const twentyIds = new Set(twentyOne.slice(0, 20).map((r) => r.application_id));
+  const twentyOneIds = new Set(twentyOne.map((r) => r.application_id));
+
+  expect(MAX_INTERVIEW_QUESTION_APPLICATIONS).toBe(20);
+  expect(buildInterviewQuestionsPayload(twentyOne, twentyIds)).toHaveLength(20);
+  expect(interviewQuestionsSelectionError(t("vi"), twentyOne, twentyIds)).toBeNull();
+  expect(interviewQuestionsSelectionError(t("vi"), twentyOne, twentyOneIds)).toBe(
+    "Chỉ chọn tối đa 20 ứng viên mỗi lượt sinh câu hỏi phỏng vấn.",
+  );
+  expect(interviewQuestionsSelectionError(t("en"), twentyOne, twentyOneIds)).toBe(
+    "Select at most 20 candidates per interview question request.",
+  );
+
+  const withPending = [
+    makeResult({
+      application_id: "pending-q",
+      interview_questions: {
+        status: "PENDING",
+        model: "gpt-4.1-mini",
+        prompt_version: "v1",
+        created_at: "2026-11-29T08:00:00Z",
+        error_code: null,
+        questions: null,
+      },
+    }),
+  ];
+  expect(interviewQuestionsSelectionError(t("vi"), withPending, new Set(["pending-q"]))).toBe(
+    CATALOGS.vi.scoring.questionsAlreadyPending,
+  );
+
+  expect(canRetryInterviewQuestions(null)).toBe(false);
+  expect(
+    canRetryInterviewQuestions({
+      status: "FAILED",
+      model: "m",
+      prompt_version: "v1",
+      created_at: "2026-11-29T08:00:00Z",
+      error_code: "LLM_UNAVAILABLE",
+      questions: null,
+    }),
+  ).toBe(true);
+  expect(
+    canRetryInterviewQuestions({
+      status: "FAILED",
+      model: "m",
+      prompt_version: "v1",
+      created_at: "2026-11-29T08:00:00Z",
+      error_code: "STUCK",
+      questions: null,
+    }),
+  ).toBe(true);
+  expect(
+    canRetryInterviewQuestions({
+      status: "FAILED",
+      model: "m",
+      prompt_version: "v1",
+      created_at: "2026-11-29T08:00:00Z",
+      error_code: "QUESTION_GEN_FAILED",
+      questions: null,
+    }),
+  ).toBe(false);
+
+  expect(interviewQuestionsError(t("vi"), 402)).toBe(CATALOGS.vi.scoring.budgetExceeded);
+  expect(interviewQuestionsError(t("en"), 409)).toBe(CATALOGS.en.scoring.questionsConflict);
+  expect(interviewQuestionsError(t("en"), 422)).toBe(
+    "Select at most 20 candidates per interview question request.",
+  );
+  expect(interviewQuestionsError(t("en"), 503)).toBe(CATALOGS.en.scoring.unpricedModel);
+  expect(interviewQuestionsError(t("en"), 500)).toBe(CATALOGS.en.scoring.questionsStartFailed);
 });

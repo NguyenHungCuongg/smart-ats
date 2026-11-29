@@ -374,3 +374,60 @@ test("formats all seven Workspace, Invitation, and Member actions in Vietnamese 
   expect(render(postCreated, "vi")).toBe("Nguyễn Văn An đã đăng tin tuyển dụng lên Facebook Page.");
   expect(render(postCreated, "en")).toBe("Nguyễn Văn An published a job post to Facebook Page.");
 });
+
+test("formats interview question Audit Log actions in Vietnamese and English", () => {
+  const requestedUser = makeEntry("job.interview_questions_requested", {
+    after: { scoring_run_id: "r1", application_count: 1 },
+  });
+  expect(render(requestedUser, "vi")).toBe(
+    "Nguyễn Văn An đã yêu cầu sinh câu hỏi phỏng vấn cho 1 Application.",
+  );
+  expect(render(requestedUser, "en")).toBe(
+    "Nguyễn Văn An requested interview questions for 1 Application.",
+  );
+
+  const requestedAgent = makeEntry("job.interview_questions_requested", {
+    actor_type: "AGENT",
+    actor: USER_ACTOR,
+    after: { scoring_run_id: "r1", application_count: 4 },
+  });
+  expect(render(requestedAgent, "vi")).toBe(
+    "Agent (Nguyễn Văn An) đã yêu cầu sinh câu hỏi phỏng vấn cho 4 Application.",
+  );
+  expect(render(requestedAgent, "en")).toBe(
+    "Agent (Nguyễn Văn An) requested interview questions for 4 Applications.",
+  );
+
+  const retried = makeEntry("application.interview_questions_retried", {
+    before: { status: "FAILED", error_code: "LLM_UNAVAILABLE" },
+    after: { scoring_run_id: "r1", status: "PENDING", error_code: null },
+  });
+  expect(render(retried, "vi")).toBe(
+    "Nguyễn Văn An đã chạy lại sinh câu hỏi phỏng vấn cho Application.",
+  );
+  expect(render(retried, "en")).toBe(
+    "Nguyễn Văn An retried generating interview questions for the Application.",
+  );
+
+  const generatedOk = makeEntry("application.interview_questions_generated", {
+    actor_type: "SYSTEM",
+    actor: null,
+    before: { status: "PENDING" },
+    after: { scoring_run_id: "r1", status: "SUCCEEDED", question_count: 4 },
+  });
+  expect(render(generatedOk, "vi")).toBe("Hệ thống đã sinh 4 câu hỏi phỏng vấn cho Application.");
+  expect(render(generatedOk, "en")).toBe(
+    "System generated 4 interview questions for the Application.",
+  );
+
+  const generatedFailed = makeEntry("application.interview_questions_generated", {
+    actor_type: "SYSTEM",
+    actor: null,
+    before: { status: "PENDING" },
+    after: { scoring_run_id: "r1", status: "FAILED", error_code: "STUCK" },
+  });
+  expect(render(generatedFailed, "vi")).toBe("Hệ thống sinh câu hỏi phỏng vấn thất bại (STUCK).");
+  expect(render(generatedFailed, "en")).toBe(
+    "System failed to generate interview questions (STUCK).",
+  );
+});

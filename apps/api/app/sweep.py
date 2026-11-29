@@ -96,6 +96,34 @@ def tenant(tenant_id: uuid.UUID, session: Session) -> None:
             results.append((tid, *args))
     outbox.enqueue_after_commit(session, scoring_runs.score_application, *results)
 
+    question_sets = []
+    for qset in _stuck(
+        session,
+        "interview_question_sets",
+        "attempts",
+        "enqueued_at",
+        "SELECT q.id, q.score_result_id, q.created_by, q.attempts,"
+        "  s.scoring_run_id AS run_id, s.application_id, r.job_id"
+        " FROM interview_question_sets q"
+        "  JOIN score_results s ON s.id = q.score_result_id"
+        "  JOIN scoring_runs r ON r.id = s.scoring_run_id"
+        " WHERE q.status = 'PENDING' AND q.enqueued_at < now() - :after"
+        " FOR NO KEY UPDATE OF q SKIP LOCKED",
+    ):
+        if qset.attempts >= MAX_ATTEMPTS:
+            scoring_runs.fail_interview_questions(
+                session,
+                qset.id,
+                qset.created_by,
+                qset.job_id,
+                qset.run_id,
+                qset.application_id,
+                "STUCK",
+            )
+        else:
+            question_sets.append((tid, str(qset.score_result_id)))
+    outbox.enqueue_after_commit(session, scoring_runs.generate_interview_questions, *question_sets)
+
     sends = []
     for email in _stuck(
         session,

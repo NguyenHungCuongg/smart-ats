@@ -246,6 +246,16 @@ WRITES: dict[str, tuple[str, str, dict[str, Any]]] = {
         f"/scoring-runs/{uuid.uuid4()}/results/{uuid.uuid4()}/retry",
         {},
     ),
+    "request interview questions": (
+        "POST",
+        f"/scoring-runs/{uuid.uuid4()}/interview-questions",
+        {"json": {"application_ids": [str(uuid.uuid4())]}},
+    ),
+    "retry interview questions": (
+        "POST",
+        f"/scoring-runs/{uuid.uuid4()}/results/{uuid.uuid4()}/interview-questions/retry",
+        {},
+    ),
     "publish channel post": ("POST", "/channel-posts", {"json": {"message": "Job text"}}),
 }
 

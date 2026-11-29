@@ -16,7 +16,7 @@ from typing import Any, Literal
 
 from celery.exceptions import TaskPredicate
 from fastapi import APIRouter, HTTPException, status
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -26,6 +26,12 @@ from app.pipeline import Stage
 from app.worker import tenant_task
 from smart_ats_scoring.embedding import Embedder, EmbeddingResult, embedder_from_env, threshold
 from smart_ats_scoring.extraction import ExtractionError, extract_text
+from smart_ats_scoring.interview_questions import (
+    INTERVIEW_QUESTIONS_PROMPT_VERSION,
+)
+from smart_ats_scoring.interview_questions import (
+    generate_interview_questions as generate_questions,
+)
 from smart_ats_scoring.llm import UnusableResponse, Usage, is_transient_error, llm_from_env
 from smart_ats_scoring.scoring import PROMPT_VERSION, RUBRIC_VERSION, score
 from smart_ats_scoring.scoring import Weights as ScoringWeights
@@ -33,6 +39,10 @@ from smart_ats_scoring.scoring import Weights as ScoringWeights
 log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/jobs")
+
+# FR-A1.4: at most 20 SCORED Applications per interview-question generation request.
+MAX_INTERVIEW_QUESTION_APPLICATIONS = 20
+_INTERVIEW_Q_RETRYABLE_ERRORS: frozenset[str] = ai.RETRYABLE_ERRORS | {"STUCK"}
 
 # A run runs until none of its rows is PENDING, however long that takes: beat's sweep fails a
 # row whose task is lost for good (SAD §6), so no run blocks its Job forever. The one definition
@@ -48,15 +58,58 @@ _SCORE_RESULT_SELECT = (
     "  s.grounding_rate,"
     "  CASE WHEN jsonb_typeof(d.blind_profile->'anomalies') = 'array'"
     "    THEN d.blind_profile->'anomalies' ELSE CAST('[]' AS jsonb) END AS anomalies,"
-    "  s.error_code"
+    "  s.error_code,"
+    "  CASE WHEN q.id IS NULL THEN NULL ELSE jsonb_build_object("
+    "    'status', q.status, 'model', q.model, 'prompt_version', q.prompt_version,"
+    "    'created_at', q.created_at, 'error_code', q.error_code, 'questions', q.questions"
+    "  ) END AS interview_questions"
     " FROM score_results s JOIN applications a ON a.id = s.application_id"
     "  JOIN candidates c ON c.id = a.candidate_id"
     "  JOIN cv_documents d ON d.id = s.cv_document_id"
+    "  LEFT JOIN interview_question_sets q ON q.score_result_id = s.id"
 )
 
 
 class RunCreated(BaseModel):
     run_id: uuid.UUID
+
+
+class InterviewQuestionItem(BaseModel):
+    target_type: Literal["GAP", "SOFT_SKILL_CLAIM"]
+    target_text: str
+    question: str
+    purpose: str
+    follow_up: str
+    good_answer_signals: str
+
+
+class InterviewQuestionSetOut(BaseModel):
+    status: Literal["PENDING", "SUCCEEDED", "FAILED"]
+    model: str
+    prompt_version: str
+    created_at: datetime
+    error_code: str | None
+    questions: list[InterviewQuestionItem] | None
+
+
+class InterviewQuestionsRequest(BaseModel):
+    application_ids: list[uuid.UUID]
+
+    @field_validator("application_ids")
+    @classmethod
+    def _validate_application_ids(cls, value: list[uuid.UUID]) -> list[uuid.UUID]:
+        if not (1 <= len(value) <= MAX_INTERVIEW_QUESTION_APPLICATIONS):
+            raise ValueError(
+                f"Choose between 1 and {MAX_INTERVIEW_QUESTION_APPLICATIONS} Applications"
+            )
+        if len(set(value)) != len(value):
+            raise ValueError("Duplicate application_ids are not allowed")
+        return value
+
+
+class InterviewQuestionsQueued(BaseModel):
+    run_id: uuid.UUID
+    application_ids: list[uuid.UUID]
 
 
 class ScoreResult(BaseModel):
@@ -82,6 +135,7 @@ class ScoreResult(BaseModel):
     grounding_rate: float | None
     anomalies: list[str]
     error_code: str | None
+    interview_questions: InterviewQuestionSetOut | None = None
 
 
 class ScoringRun(BaseModel):
@@ -261,6 +315,172 @@ async def retry_result(
         await auth.db.execute(
             text(f"{_SCORE_RESULT_SELECT} WHERE s.id = :id"),
             {"id": row.id},
+        )
+    ).one()
+    return ScoreResult(**refreshed._mapping)
+
+
+@router.post(
+    "/{job_id}/scoring-runs/{run_id}/interview-questions",
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def request_interview_questions(
+    job_id: uuid.UUID,
+    run_id: uuid.UUID,
+    body: InterviewQuestionsRequest,
+    auth: LockedJob,
+) -> InterviewQuestionsQueued:
+    """Queue personalized 4-part STAR interview questions for 1..20 SCORED Applications."""
+    run_exists = await auth.db.scalar(
+        text("SELECT 1 FROM scoring_runs WHERE id = :run_id AND job_id = :job_id"),
+        {"run_id": run_id, "job_id": job_id},
+    )
+    if run_exists is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Scoring Run not found")
+
+    rows = (
+        await auth.db.execute(
+            text(
+                "SELECT s.id, s.application_id, s.status, q.status AS iq_status"
+                " FROM score_results s"
+                " LEFT JOIN interview_question_sets q ON q.score_result_id = s.id"
+                " WHERE s.scoring_run_id = :run_id"
+                "  AND s.application_id = ANY(:application_ids)"
+                " FOR UPDATE OF s"
+            ),
+            {"run_id": run_id, "application_ids": body.application_ids},
+        )
+    ).all()
+    by_app = {row.application_id: row for row in rows}
+    if len(by_app) != len(body.application_ids):
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND,
+            "One or more Applications were not found in this Scoring Run",
+        )
+    if any(row.status != "SCORED" for row in rows):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "Interview questions can only be generated for SCORED Applications",
+        )
+    if any(row.iq_status == "PENDING" for row in rows):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "Interview questions are already being generated for one or more Applications",
+        )
+
+    model = os.environ["LLM_REASONING_MODEL"]
+    if not usage.priced(model):
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "The AI model has no price in the ledger"
+        )
+    await usage.check_budget(auth.db, {"INTERVIEW_Q": len(body.application_ids)})
+
+    score_result_ids = [by_app[app_id].id for app_id in body.application_ids]
+    await auth.db.execute(
+        text(
+            "INSERT INTO interview_question_sets ("
+            "  tenant_id, score_result_id, status, questions, model, prompt_version,"
+            "  error_code, attempts, enqueued_at, created_by, created_at, updated_at"
+            ")"
+            " SELECT :tenant_id, sr_id, 'PENDING', NULL, :model, :prompt_version,"
+            "   NULL, 1, now(), :user_id, now(), now()"
+            " FROM unnest(CAST(:score_result_ids AS uuid[])) AS sr_id"
+            " ON CONFLICT (score_result_id) DO UPDATE SET"
+            "  status = 'PENDING',"
+            "  questions = NULL,"
+            "  model = EXCLUDED.model,"
+            "  prompt_version = EXCLUDED.prompt_version,"
+            "  error_code = NULL,"
+            "  attempts = 1,"
+            "  enqueued_at = now(),"
+            "  created_by = EXCLUDED.created_by,"
+            "  updated_at = now()"
+        ),
+        {
+            "tenant_id": auth.tenant_id,
+            "score_result_ids": score_result_ids,
+            "model": model,
+            "prompt_version": INTERVIEW_QUESTIONS_PROMPT_VERSION,
+            "user_id": auth.user_id,
+        },
+    )
+    await audit.arecord(
+        auth.db,
+        actor_type="USER",
+        actor_user_id=auth.user_id,
+        action="job.interview_questions_requested",
+        entity_id=job_id,
+        after={
+            "scoring_run_id": str(run_id),
+            "application_count": len(body.application_ids),
+        },
+        ip=auth.ip,
+    )
+    outbox.enqueue_after_commit(
+        auth.db,
+        generate_interview_questions,
+        *[(str(auth.tenant_id), str(sr_id)) for sr_id in score_result_ids],
+    )
+    return InterviewQuestionsQueued(run_id=run_id, application_ids=body.application_ids)
+
+
+@router.post(
+    "/{job_id}/scoring-runs/{run_id}/results/{application_id}/interview-questions/retry",
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def retry_interview_questions(
+    job_id: uuid.UUID, run_id: uuid.UUID, application_id: uuid.UUID, auth: LockedJob
+) -> ScoreResult:
+    """Re-enqueue one failed interview question set whose failure was transient or stuck."""
+    row = (
+        await auth.db.execute(
+            text(
+                "SELECT q.id, q.score_result_id, q.status, q.error_code, q.model"
+                " FROM interview_question_sets q"
+                " JOIN score_results s ON s.id = q.score_result_id"
+                " JOIN scoring_runs r ON r.id = s.scoring_run_id"
+                " WHERE s.scoring_run_id = :run_id AND s.application_id = :application_id"
+                "  AND r.job_id = :job_id FOR UPDATE OF q"
+            ),
+            {"run_id": run_id, "application_id": application_id, "job_id": job_id},
+        )
+    ).one_or_none()
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Interview questions not found")
+    if row.status != "FAILED" or row.error_code not in _INTERVIEW_Q_RETRYABLE_ERRORS:
+        raise HTTPException(status.HTTP_409_CONFLICT, "The interview questions cannot be retried")
+    if not usage.priced(row.model):
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "The AI model has no price in the ledger"
+        )
+    await usage.check_budget(auth.db, {"INTERVIEW_Q": 1})
+    await auth.db.execute(
+        text(
+            "UPDATE interview_question_sets SET status = 'PENDING', questions = NULL,"
+            "  error_code = NULL, attempts = 1, enqueued_at = now(), created_by = :user_id,"
+            "  updated_at = now() WHERE id = :id"
+        ),
+        {"id": row.id, "user_id": auth.user_id},
+    )
+    await audit.arecord(
+        auth.db,
+        actor_type="USER",
+        actor_user_id=auth.user_id,
+        action="application.interview_questions_retried",
+        entity_id=application_id,
+        before={"status": row.status, "error_code": row.error_code},
+        after={"scoring_run_id": str(run_id), "status": "PENDING", "error_code": None},
+        ip=auth.ip,
+    )
+    outbox.enqueue_after_commit(
+        auth.db,
+        generate_interview_questions,
+        (str(auth.tenant_id), str(row.score_result_id)),
+    )
+    refreshed = (
+        await auth.db.execute(
+            text(f"{_SCORE_RESULT_SELECT} WHERE s.id = :id"),
+            {"id": row.score_result_id},
         )
     ).one()
     return ScoreResult(**refreshed._mapping)
@@ -492,6 +712,185 @@ def _finished(
             "job_id": str(job_id),
             "run_id": run_id,
             "application_id": application_id,
+            "status": status,
+        },
+    )
+
+
+@tenant_task(
+    name="scoring_runs.generate_interview_questions",
+    queue="llm",
+    max_retries=len(ai.RETRY_BACKOFF_SECONDS),
+)
+def generate_interview_questions(
+    tenant_id: uuid.UUID, session: Session, score_result_id: str
+) -> None:
+    """Generate 4-part STAR interview questions for one SCORED Application (FR-A1.4)."""
+    row = session.execute(
+        text(
+            "SELECT q.id, q.score_result_id, q.model, q.created_by,"
+            "  s.scoring_run_id, s.application_id, s.fit_gap_report, s.rubric_grades,"
+            "  r.job_id, r.criteria_snapshot,"
+            "  d.blind_profile, d.parsed_profile"
+            " FROM interview_question_sets q"
+            " JOIN score_results s ON s.id = q.score_result_id"
+            " JOIN scoring_runs r ON r.id = s.scoring_run_id"
+            " JOIN cv_documents d ON d.id = s.cv_document_id"
+            " WHERE q.score_result_id = :score_result_id AND q.status = 'PENDING'"
+            " FOR UPDATE OF q"
+        ),
+        {"score_result_id": score_result_id},
+    ).one_or_none()
+    if row is None:
+        return  # redelivered (acks_late) after it finished
+
+    profile = row.blind_profile if row.blind_profile is not None else row.parsed_profile
+    error = None
+    generated = None
+    if profile is None or row.fit_gap_report is None:
+        error = "QUESTION_GEN_FAILED"
+    else:
+        try:
+            llm = llm_from_env(row.model, max_retries=0)
+            with ai.llm_call(session, tenant_id):
+                generated = generate_questions(
+                    row.criteria_snapshot,
+                    profile,
+                    row.fit_gap_report,
+                    row.rubric_grades,
+                    llm,
+                )
+        except TaskPredicate:
+            raise
+        except Exception as e:
+            if is_transient_error(e):
+                log.warning(
+                    "transient error generating interview questions for score result %s: %s",
+                    row.score_result_id,
+                    type(e).__name__,
+                )
+                error = ai.retry_transient_error(e)
+            else:
+                log.exception(
+                    "generating interview questions for score result %s failed",
+                    row.score_result_id,
+                )
+                error = "QUESTION_GEN_FAILED"
+                if isinstance(e, UnusableResponse):
+                    usage.record(
+                        session,
+                        row.created_by,
+                        "INTERVIEW_Q",
+                        e.usage,
+                        "interview_question_set",
+                        row.id,
+                    )
+
+    if error is None and generated is not None:
+        usage.record(
+            session,
+            row.created_by,
+            "INTERVIEW_Q",
+            generated.usage,
+            "interview_question_set",
+            row.id,
+        )
+        session.execute(
+            text(
+                "UPDATE interview_question_sets"
+                " SET status = 'SUCCEEDED', questions = CAST(:questions AS jsonb),"
+                "  model = :model, prompt_version = :prompt_version, error_code = NULL,"
+                "  updated_at = now()"
+                " WHERE id = :id"
+            ),
+            {
+                "id": row.id,
+                "questions": json.dumps(generated.as_dicts(), ensure_ascii=False),
+                "model": generated.model,
+                "prompt_version": generated.prompt_version,
+            },
+        )
+        audit.record(
+            session,
+            actor_type="SYSTEM",
+            action="application.interview_questions_generated",
+            entity_id=row.application_id,
+            before={"status": "PENDING"},
+            after={
+                "scoring_run_id": str(row.scoring_run_id),
+                "status": "SUCCEEDED",
+                "question_count": len(generated.questions),
+            },
+        )
+        _questions_finished(
+            session,
+            row.created_by,
+            row.job_id,
+            row.scoring_run_id,
+            row.application_id,
+            "SUCCEEDED",
+        )
+    else:
+        fail_interview_questions(
+            session,
+            row.id,
+            row.created_by,
+            row.job_id,
+            row.scoring_run_id,
+            row.application_id,
+            error or "QUESTION_GEN_FAILED",
+        )
+
+
+def fail_interview_questions(
+    session: Session,
+    question_set_id: uuid.UUID,
+    user_id: uuid.UUID,
+    job_id: uuid.UUID,
+    run_id: uuid.UUID,
+    application_id: uuid.UUID,
+    error: str,
+) -> None:
+    """End an interview question set as FAILED with error, recording Audit Log and SSE."""
+    session.execute(
+        text(
+            "UPDATE interview_question_sets"
+            " SET status = 'FAILED', questions = NULL, error_code = :code, updated_at = now()"
+            " WHERE id = :id"
+        ),
+        {"id": question_set_id, "code": error},
+    )
+    audit.record(
+        session,
+        actor_type="SYSTEM",
+        action="application.interview_questions_generated",
+        entity_id=application_id,
+        before={"status": "PENDING"},
+        after={
+            "scoring_run_id": str(run_id),
+            "status": "FAILED",
+            "error_code": error,
+        },
+    )
+    _questions_finished(session, user_id, job_id, run_id, application_id, "FAILED")
+
+
+def _questions_finished(
+    session: Session,
+    user_id: uuid.UUID,
+    job_id: uuid.UUID,
+    run_id: uuid.UUID,
+    application_id: uuid.UUID,
+    status: Literal["SUCCEEDED", "FAILED"],
+) -> None:
+    events.publish(
+        session,
+        user_id,
+        "scoring.questions",
+        {
+            "job_id": str(job_id),
+            "run_id": str(run_id),
+            "application_id": str(application_id),
             "status": status,
         },
     )

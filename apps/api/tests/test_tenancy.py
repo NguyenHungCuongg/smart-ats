@@ -197,6 +197,12 @@ TENANT_TABLES = {
         " status) VALUES (:score_results, :t, :scoring_runs, :applications, :cv_documents,"
         " 'PENDING')"
     ),
+    "interview_question_sets": (
+        "INSERT INTO interview_question_sets (id, tenant_id, score_result_id, status, model,"
+        " prompt_version, attempts, enqueued_at, created_by)"
+        " VALUES (:interview_question_sets, :t, :score_results, 'PENDING', 'm', 'v1', 1,"
+        " now(), :users)"
+    ),
     "ai_usage_entries": (
         "INSERT INTO ai_usage_entries (id, tenant_id, feature, model, input_tokens, output_tokens,"
         " cached_tokens, cost_usd) VALUES (:ai_usage_entries, :t, 'SCORING', 'm', 1, 1, 0, 0.01)"
