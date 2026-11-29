@@ -165,6 +165,29 @@ def test_target_matching_ignores_case_diacritics_and_punctuation_and_accepts_sof
 
 
 @pytest.mark.parametrize(
+    "target_text",
+    [
+        "Kinh nghiệm xây dựng API thực tế và phối hợp nhóm tốt",
+        "Kiểm chứng khả năng dẫn dắt nhóm khi phỏng vấn",
+    ],
+)
+def test_soft_skill_claim_accepts_fit_gap_strengths_and_recommendations(target_text: str) -> None:
+    answer = _valid_answer()
+    answer["questions"][1]["target_text"] = target_text
+    llm = FakeLlm(answer)
+
+    result = generate_interview_questions(
+        _criteria("Python", "Kubernetes"),
+        _profile("Python"),
+        FIT_GAP_REPORT,
+        RUBRIC_GRADES,
+        llm,
+    )
+
+    assert result.questions[1].target_text == target_text
+
+
+@pytest.mark.parametrize(
     "bad_answer",
     [
         pytest.param({"questions": []}, id="empty-list"),
