@@ -3,7 +3,7 @@
 
 import type { Translator } from "../../i18n/messages";
 import type { Job, Weights } from "./criteria";
-import type { Stage } from "./pipeline";
+import { type Stage, ask, targets } from "./pipeline";
 
 /** One Fit-Gap Report item or rubric reason; `grounded` is false when no Evidence is left. */
 export type Claim = { text?: string; reason?: string; evidence: string[]; grounded: boolean };
@@ -94,9 +94,6 @@ export const TOP_N_MIN = 1;
 export const TOP_N_MAX = 50;
 export const TOP_N_DEFAULT = 5;
 
-/** Active Stages other than SHORTLISTED that can move directly to SHORTLISTED in bulk. */
-const SHORTLISTABLE_STAGES: readonly Stage[] = ["APPLIED", "SCREENING", "INTERVIEW", "OFFER"];
-
 function parseMin(raw: string): number | null {
   if (raw.trim() === "") return null;
   const parsed = Number(raw);
@@ -163,9 +160,19 @@ export function clampTopN(value: number): number {
   return Math.min(TOP_N_MAX, Math.max(TOP_N_MIN, Math.trunc(value)));
 }
 
-/** Whether a Score Result is SCORED and in an active non-SHORTLISTED Stage. */
+/** Parse a Top N text input, falling back to 5 when blank or invalid. */
+export function parseTopN(raw: string): number {
+  if (raw.trim() === "") return TOP_N_DEFAULT;
+  return clampTopN(Number(raw));
+}
+
+/** Whether a Score Result is SCORED and can move directly to SHORTLISTED in bulk. */
 export function canShortlist(result: Pick<ScoreResult, "status" | "stage">): boolean {
-  return result.status === "SCORED" && SHORTLISTABLE_STAGES.includes(result.stage);
+  return (
+    result.status === "SCORED" &&
+    targets(result.stage).includes("SHORTLISTED") &&
+    ask(result.stage, "SHORTLISTED") !== "reopen"
+  );
 }
 
 /** Pick up to N SCORED Applications from the filtered ranking eligible to move to SHORTLISTED. */

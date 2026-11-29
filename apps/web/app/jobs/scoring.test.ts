@@ -11,6 +11,7 @@ import {
   clampTopN,
   filterResults,
   newestOnly,
+  parseTopN,
   scoreBlocker,
   shortlistError,
   suggestTopN,
@@ -203,12 +204,17 @@ test("suggestTopN picks up to N SCORED results in active non-SHORTLISTED stages 
   ]);
   expect(suggestTopN(results, 2)).toEqual(["applied-1", "screening-2"]);
 
-  // Clamp boundaries 1..50 and non-finite fallback to 5.
+  // Clamp boundaries 1..50 and non-finite/blank fallback to 5.
   expect(clampTopN(0)).toBe(1);
   expect(clampTopN(-4)).toBe(1);
   expect(clampTopN(51)).toBe(50);
   expect(clampTopN(3.9)).toBe(3);
   expect(clampTopN(Number.NaN)).toBe(5);
+  expect(parseTopN("")).toBe(5);
+  expect(parseTopN("   ")).toBe(5);
+  expect(parseTopN("0")).toBe(1);
+  expect(parseTopN("60")).toBe(50);
+  expect(parseTopN("7")).toBe(7);
   expect(suggestTopN(results, 0)).toEqual(["applied-1"]);
 });
 

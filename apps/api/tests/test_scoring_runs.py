@@ -768,6 +768,28 @@ async def test_report_missing_a_fit_gap_part_fails_the_result_and_is_billed(
     ]
 
 
+def _score_with_grades(
+    monkeypatch: pytest.MonkeyPatch,
+    tasks: dict[str, tuple[str, ...]],
+    grades_by_app: dict[str, int],
+) -> None:
+    """Run score_application for each Application with the given rubric grade on all three axes."""
+    for app_id, grade in grades_by_app.items():
+        fake = FakeLlm(
+            SCORED
+            | {
+                "technical": SCORED["technical"] | {"grade": grade},
+                "soft_skills": SCORED["soft_skills"] | {"grade": grade},
+                "experience": SCORED["experience"] | {"grade": grade},
+            },
+            MODEL,
+        )
+        monkeypatch.setattr(
+            scoring_runs, "llm_from_env", lambda model, _f=fake, **_: {MODEL: _f}[model]
+        )
+        scoring_runs.score_application.apply(args=tasks[app_id]).get()
+
+
 @pytest.mark.usefixtures("redis")
 async def test_latest_ranks_results_by_total_score_with_stage_version_and_anomalies(
     client: AsyncClient,
@@ -777,13 +799,6 @@ async def test_latest_ranks_results_by_total_score_with_stage_version_and_anomal
     enqueued: list[tuple[str, ...]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def scored_with_grade(grade: int) -> dict[str, Any]:
-        return SCORED | {
-            "technical": SCORED["technical"] | {"grade": grade},
-            "soft_skills": SCORED["soft_skills"] | {"grade": grade},
-            "experience": SCORED["experience"] | {"grade": grade},
-        }
-
     # Seven Applications: distinct scores, a score tie, a PENDING row, and two FAILED rows
     # sharing a timestamp.
     low = add_application(recruiter, objects, job)
@@ -857,18 +872,16 @@ async def test_latest_ranks_results_by_total_score_with_stage_version_and_anomal
         id=low["id"],
     )
 
-    grades_by_app = {
-        low["id"]: 2,
-        high["id"]: 5,
-        tie_older["id"]: 4,
-        tie_newer["id"]: 4,
-    }
-    for app_id, grade in grades_by_app.items():
-        fake = FakeLlm(scored_with_grade(grade), MODEL)
-        monkeypatch.setattr(
-            scoring_runs, "llm_from_env", lambda model, _f=fake, **_: {MODEL: _f}[model]
-        )
-        scoring_runs.score_application.apply(args=tasks[app_id]).get()
+    _score_with_grades(
+        monkeypatch,
+        tasks,
+        {
+            low["id"]: 2,
+            high["id"]: 5,
+            tie_older["id"]: 4,
+            tie_newer["id"]: 4,
+        },
+    )
 
     # Run the two FAILED tasks; leave `pending_row` PENDING.
     scoring_runs.score_application.apply(args=tasks[failed_1["id"]]).get()
@@ -923,20 +936,11 @@ async def test_shortlisting_top_n_updates_stage_history_timeline_and_rejects_sta
 
     await start(client, recruiter, job)
     tasks = {args[2]: args for args in enqueued}
-    for app_row, grade in ((app_low, 2), (app_mid, 4), (app_top, 5)):
-        fake = FakeLlm(
-            SCORED
-            | {
-                "technical": SCORED["technical"] | {"grade": grade},
-                "soft_skills": SCORED["soft_skills"] | {"grade": grade},
-                "experience": SCORED["experience"] | {"grade": grade},
-            },
-            MODEL,
-        )
-        monkeypatch.setattr(
-            scoring_runs, "llm_from_env", lambda model, _f=fake, **_: {MODEL: _f}[model]
-        )
-        scoring_runs.score_application.apply(args=tasks[app_row["id"]]).get()
+    _score_with_grades(
+        monkeypatch,
+        tasks,
+        {app_low["id"]: 2, app_mid["id"]: 4, app_top["id"]: 5},
+    )
 
     ranked = (await latest(client, recruiter, job)).json()["results"]
     assert [r["application_id"] for r in ranked] == [app_top["id"], app_mid["id"], app_low["id"]]

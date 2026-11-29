@@ -19,10 +19,10 @@ import {
   TOP_N_MIN,
   type TimelineEntry,
   buildShortlistPayload,
-  clampTopN,
   filterResults,
   hasActiveFilter,
   newestOnly,
+  parseTopN,
   scoreBlocker,
   shortlistError,
   suggestTopN,
@@ -182,10 +182,9 @@ export function Scoring({
 
   const allResults = run?.results ?? [];
   const filteredResults = filterResults(allResults, filter);
-  const topN = clampTopN(Number(topNInput));
-  const selectedCount = allResults.filter(
-    (r) => r.status === "SCORED" && selected.has(r.application_id),
-  ).length;
+  const topN = parseTopN(topNInput);
+  const shortlistPayload = buildShortlistPayload(filteredResults, selected);
+  const selectedCount = shortlistPayload.applications.length;
 
   const ranks = new Map<string, number>();
   let nextRank = 1;
@@ -202,20 +201,18 @@ export function Scoring({
   }
 
   async function onConfirmShortlist() {
-    if (!run) return;
-    const payload = buildShortlistPayload(run.results, selected);
-    if (payload.applications.length === 0) return;
+    if (!run || shortlistPayload.applications.length === 0) return;
     setShortlisting(true);
     const response = await apiFetch(`/api/jobs/${job.id}/applications/stage`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(shortlistPayload),
     });
     setShortlisting(false);
     if (response.status === 401) return window.location.replace("/login");
     if (response.ok) {
       setSelected(new Set());
-      setShortlistStatus({ kind: "success", count: payload.applications.length });
+      setShortlistStatus({ kind: "success", count: shortlistPayload.applications.length });
       setVersion((v) => v + 1);
       onStageChanged?.();
     } else {
