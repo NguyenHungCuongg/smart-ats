@@ -38,6 +38,7 @@ def test_check_loads_every_task_module_itself() -> None:
             "apply.parse_cv",
             "emails.send_email",
             "jobs.parse",
+            "scoring_runs.generate_interview_questions",
             "scoring_runs.score_application",
             "sweep.stuck_rows",
             "sweep.tenant",
@@ -51,6 +52,7 @@ def test_every_tenant_task_is_redelivered_if_its_worker_dies(worker: Celery) -> 
         "apply.parse_cv",
         "jobs.parse",
         "uploads.parse_cv",
+        "scoring_runs.generate_interview_questions",
         "scoring_runs.score_application",
         "sweep.tenant",
     ):

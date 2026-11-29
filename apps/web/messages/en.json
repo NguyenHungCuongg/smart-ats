@@ -410,7 +410,37 @@
     "shortlistedSuccess": "Moved {count, plural, one {# candidate} other {# candidates}} to Shortlisted.",
     "shortlistConflict": "Candidate data just changed, or a selected Application cannot move to Shortlisted. Reloaded the latest data.",
     "shortlistReopenRequired": "Rejected Applications must be reopened one by one with a reason on the Kanban Board.",
-    "shortlistFailed": "Couldn't confirm the Shortlist. Please try again."
+    "shortlistFailed": "Couldn't confirm the Shortlist. Please try again.",
+    "generateQuestions": "Generate interview questions",
+    "generateQuestionsCount": "Generate interview questions ({count})",
+    "generateQuestionsOne": "Generate questions",
+    "regenerateQuestions": "Regenerate questions",
+    "generateQuestionsCandidate": "Generate interview questions for {name}",
+    "retryQuestions": "Retry questions",
+    "retryQuestionsCandidate": "Retry generating interview questions for {name}",
+    "questionsTitle": "Interview questions",
+    "questionsEmpty": "No interview questions generated for this candidate yet.",
+    "questionsGenerating": "Generating interview questions…",
+    "questionsQueued": "Queued interview question generation for {count, plural, one {# candidate} other {# candidates}}.",
+    "questionsLimitExceeded": "Select at most {max} candidates per interview question request.",
+    "questionsAlreadyPending": "One or more selected candidates are already generating interview questions. Wait until they finish.",
+    "questionsConflict": "Couldn't generate questions for the selected candidates (some aren't scored yet or are already generating).",
+    "questionsStartFailed": "Couldn't request interview questions. Please try again.",
+    "questionsRetryFailed": "Couldn't retry generating interview questions.",
+    "questionsFailed": "Couldn't generate interview questions.",
+    "questionsError": {
+      "QUESTION_GEN_FAILED": "The AI call failed or returned questions that didn't pass validation.",
+      "LLM_UNAVAILABLE": "The AI service was temporarily unavailable.",
+      "STUCK": "The system couldn't generate interview questions after several attempts."
+    },
+    "questionTarget": {
+      "GAP": "Gap",
+      "SOFT_SKILL_CLAIM": "Soft-Skill Claim"
+    },
+    "questionStarLabel": "STAR question",
+    "questionPurposeLabel": "Evaluation purpose",
+    "questionFollowUpLabel": "Follow-up angle",
+    "questionSignalsLabel": "Good answer signals"
   },
   "uploads": {
     "budgetExceeded": "Monthly AI budget exceeded. Ask a Company Admin to review AI usage.",
@@ -582,7 +612,8 @@
       "reviewersChanged": "{actor} updated the Reviewers ({count, plural, one {# Reviewer} other {# Reviewers}}).",
       "cvsUploaded": "{actor} uploaded {count, plural, one {# CV} other {# CVs}}.",
       "cvParseRetried": "{actor} retried parsing a CV.",
-      "scoringRunStarted": "{actor} started a Scoring Run for {count, plural, one {# Application} other {# Applications}}."
+      "scoringRunStarted": "{actor} started a Scoring Run for {count, plural, one {# Application} other {# Applications}}.",
+      "interviewQuestionsRequested": "{actor} requested interview questions for {count, plural, one {# Application} other {# Applications}}."
     },
     "application": {
       "created": "{actor} created the Application ({source}, Stage {stage}).",
@@ -590,6 +621,9 @@
       "scoreRetried": "{actor} retried scoring the Application.",
       "scoredSucceeded": "{actor} scored the Application (Total {score}).",
       "scoredFailed": "{actor} failed to score the Application ({error}).",
+      "interviewQuestionsRetried": "{actor} retried generating interview questions for the Application.",
+      "interviewQuestionsGenerated": "{actor} generated {count, plural, one {# interview question} other {# interview questions}} for the Application.",
+      "interviewQuestionsFailed": "{actor} failed to generate interview questions ({error}).",
       "emailSent": "{actor} sent the {kind} email.",
       "emailFailed": "{actor} failed to send the {kind} email."
     },

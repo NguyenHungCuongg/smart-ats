@@ -24,15 +24,15 @@
 
 ## 2. Tổng quan Giai đoạn
 
-| Giai đoạn                              | Trạng thái                                    |
-| -------------------------------------- | --------------------------------------------- |
-| **0. Nền tảng dự án**                  | ✅                                            |
-| **1. Vertical Slice**                  | ✅ phần kỹ thuật & tập dev (còn báo cáo §3.1) |
-| **2. Chất lượng chấm điểm & ATS lõi**  | 🔄 đang thực hiện (§3.2)                      |
-| **3. Hoàn thiện ATS**                  | 🔄 đang thực hiện (§3.3; đã xong FR-A3.3–3.5) |
-| **4. Agent**                           | ⬜                                            |
-| **5. Thực nghiệm chính thức & gia cố** | ⬜                                            |
-| **6. Hoàn thiện & bảo vệ**             | ⬜                                            |
+| Giai đoạn                              | Trạng thái                                             |
+| -------------------------------------- | ------------------------------------------------------ |
+| **0. Nền tảng dự án**                  | ✅                                                     |
+| **1. Vertical Slice**                  | ✅ phần kỹ thuật & tập dev (còn báo cáo §3.1)          |
+| **2. Chất lượng chấm điểm & ATS lõi**  | 🔄 đang thực hiện (§3.2)                               |
+| **3. Hoàn thiện ATS**                  | 🔄 đang thực hiện (§3.3; đã xong FR-A1.4, FR-A3.3–3.5) |
+| **4. Agent**                           | ⬜                                                     |
+| **5. Thực nghiệm chính thức & gia cố** | ⬜                                                     |
+| **6. Hoàn thiện & bảo vệ**             | ⬜                                                     |
 
 Mỗi giai đoạn chia thành ba workstream: **Nền tảng** (backend, bảo mật, pipeline ATS), **AI & Thực nghiệm** (extract, chấm điểm, agent, eval harness), **Dữ liệu & Báo cáo**.
 
@@ -130,7 +130,8 @@ Phần không cần nhãn (workstream Nền tảng, cùng retry, idempotency và
 
 **AI & Thực nghiệm**
 
-- Talent Rediscovery (FR-A1.6); câu hỏi phỏng vấn (FR-A1.4); trợ lý email soạn theo tone (FR-A2.1).
+- ✅ Xếp hạng, lọc nhiều tiêu chí, chốt Shortlist và sinh câu hỏi phỏng vấn cá nhân hóa theo STAR (FR-A1.4, #144–#146).
+- Talent Rediscovery (FR-A1.6); trợ lý email soạn theo tone (FR-A2.1).
 - Experiment 6 sơ bộ trên tập dev.
 - Viết các kịch bản của Experiment 3 cùng tập hành động chấp nhận được, và baseline workflow, **trước** khi code Agent.
 - PDF (FR-A1.5, P2).

@@ -31,6 +31,7 @@ const v0: ScoreResult = {
   fit_gap_report: { strengths: [claim], gaps: [claim], recommendations: [claim] },
   anomalies: [],
   error_code: null,
+  interview_questions: null,
 };
 
 const v1: ScoreResult = {
@@ -304,5 +305,143 @@ test("Scoring shows ranking and filters but hides selection, Top N, and Shortlis
     expect(html).not.toContain("Suggest Top N");
     expect(html).not.toContain("Select Top 5");
     expect(html).not.toContain("Confirm Shortlist");
+    expect(html).not.toContain("Generate interview questions");
   }
+});
+
+const SAMPLE_QUESTIONS: NonNullable<ScoreResult["interview_questions"]> = {
+  status: "SUCCEEDED",
+  model: "gpt-4.1-mini",
+  prompt_version: "v1",
+  created_at: "2026-11-29T09:00:00Z",
+  error_code: null,
+  questions: [
+    {
+      target_type: "GAP",
+      target_text: "Thiếu Kubernetes",
+      question: "Hãy kể về một lần bạn triển khai dịch vụ lên hạ tầng mới theo STAR?",
+      purpose: "Đánh giá khả năng học và làm chủ Kubernetes.",
+      follow_up: "Bạn đã khắc phục lỗi cấu hình đầu tiên ra sao?",
+      good_answer_signals: "Nêu rõ bối cảnh, các bước thử nghiệm và kết quả đo được.",
+    },
+    {
+      target_type: "SOFT_SKILL_CLAIM",
+      target_text: "Dẫn dắt nhóm 3 người",
+      question: "Mô tả một lần nhóm bạn gặp bất đồng kỹ thuật và cách bạn xử lý?",
+      purpose: "Kiểm chứng kỹ năng dẫn dắt nhóm tự khai trong CV.",
+      follow_up: "Khi không đạt đồng thuận, bạn chốt phương án thế nào?",
+      good_answer_signals: "Thể hiện lắng nghe, lập luận dựa trên dữ liệu và trách nhiệm.",
+    },
+  ],
+};
+
+test("Result renders 4-part STAR interview questions, PENDING, retryable FAILED, and hides actions for read-only", () => {
+  const withQuestions: ScoreResult = { ...v1, interview_questions: SAMPLE_QUESTIONS };
+
+  const viEditable = renderToStaticMarkup(
+    <NextIntlClientProvider locale="vi" messages={CATALOGS.vi}>
+      <Result result={withQuestions} onGenerateQuestions={() => {}} onRetryQuestions={() => {}} />
+    </NextIntlClientProvider>,
+  );
+  expect(viEditable).toContain("Câu hỏi phỏng vấn");
+  expect(viEditable).toContain("Gap");
+  expect(viEditable).toContain("Thiếu Kubernetes");
+  expect(viEditable).toContain("Soft-Skill Claim");
+  expect(viEditable).toContain("Dẫn dắt nhóm 3 người");
+  expect(viEditable).toContain("Câu hỏi STAR");
+  expect(viEditable).toContain("Mục đích đánh giá");
+  expect(viEditable).toContain("Góc hỏi bổ trợ");
+  expect(viEditable).toContain("Tín hiệu câu trả lời tốt");
+  expect(viEditable).toContain(
+    "Hãy kể về một lần bạn triển khai dịch vụ lên hạ tầng mới theo STAR?",
+  );
+  expect(viEditable).toContain("Sinh lại câu hỏi");
+
+  // Reviewer / ARCHIVED Job sees all 4 parts but no generate/retry buttons.
+  const enReadOnly = renderToStaticMarkup(
+    <NextIntlClientProvider locale="en" messages={CATALOGS.en}>
+      <Result result={withQuestions} />
+    </NextIntlClientProvider>,
+  );
+  expect(enReadOnly).toContain("Interview questions");
+  expect(enReadOnly).toContain("STAR question");
+  expect(enReadOnly).toContain("Evaluation purpose");
+  expect(enReadOnly).toContain("Follow-up angle");
+  expect(enReadOnly).toContain("Good answer signals");
+  expect(enReadOnly).toContain("Thiếu Kubernetes");
+  expect(enReadOnly).not.toContain("Regenerate questions");
+  expect(enReadOnly).not.toContain("Generate questions");
+
+  // PENDING state shows live status and hides generate button.
+  const pendingHtml = renderToStaticMarkup(
+    <NextIntlClientProvider locale="en" messages={CATALOGS.en}>
+      <Result
+        result={{
+          ...v1,
+          interview_questions: {
+            status: "PENDING",
+            model: "gpt-4.1-mini",
+            prompt_version: "v1",
+            created_at: "2026-11-29T09:00:00Z",
+            error_code: null,
+            questions: null,
+          },
+        }}
+        onGenerateQuestions={() => {}}
+      />
+    </NextIntlClientProvider>,
+  );
+  expect(pendingHtml).toContain("Generating interview questions…");
+  expect(pendingHtml).not.toContain("Generate questions");
+
+  // FAILED with STUCK or LLM_UNAVAILABLE shows retry button only when editable.
+  for (const code of ["LLM_UNAVAILABLE", "STUCK"] as const) {
+    const failedResult: ScoreResult = {
+      ...v1,
+      interview_questions: {
+        status: "FAILED",
+        model: "gpt-4.1-mini",
+        prompt_version: "v1",
+        created_at: "2026-11-29T09:00:00Z",
+        error_code: code,
+        questions: null,
+      },
+    };
+    const editableRetry = renderToStaticMarkup(
+      <NextIntlClientProvider locale="en" messages={CATALOGS.en}>
+        <Result result={failedResult} onGenerateQuestions={() => {}} onRetryQuestions={() => {}} />
+      </NextIntlClientProvider>,
+    );
+    expect(editableRetry).toContain("Retry questions");
+
+    const readOnlyFailed = renderToStaticMarkup(
+      <NextIntlClientProvider locale="en" messages={CATALOGS.en}>
+        <Result result={failedResult} />
+      </NextIntlClientProvider>,
+    );
+    expect(readOnlyFailed).not.toContain("Retry questions");
+  }
+
+  // FAILED with QUESTION_GEN_FAILED hides Retry questions but keeps Generate questions when editable.
+  const detFailed = renderToStaticMarkup(
+    <NextIntlClientProvider locale="en" messages={CATALOGS.en}>
+      <Result
+        result={{
+          ...v1,
+          interview_questions: {
+            status: "FAILED",
+            model: "gpt-4.1-mini",
+            prompt_version: "v1",
+            created_at: "2026-11-29T09:00:00Z",
+            error_code: "QUESTION_GEN_FAILED",
+            questions: null,
+          },
+        }}
+        onGenerateQuestions={() => {}}
+        onRetryQuestions={() => {}}
+      />
+    </NextIntlClientProvider>,
+  );
+  expect(detFailed).not.toContain("Retry questions");
+  expect(detFailed).toContain("Generate questions");
 });

@@ -11,6 +11,7 @@ import {
   type AnomalyFilter,
   type Claim,
   DEFAULT_RESULT_FILTER,
+  type InterviewQuestionSet,
   type ResultFilter,
   type ScoreResult,
   type ScoringRun,
@@ -18,9 +19,13 @@ import {
   TOP_N_MAX,
   TOP_N_MIN,
   type TimelineEntry,
+  buildInterviewQuestionsPayload,
   buildShortlistPayload,
+  canRetryInterviewQuestions,
   filterResults,
   hasActiveFilter,
+  interviewQuestionsError,
+  interviewQuestionsSelectionError,
   newestOnly,
   parseTopN,
   scoreBlocker,
@@ -47,8 +52,12 @@ const RESULT_ERRORS = [
   "LLM_UNAVAILABLE",
 ] as const;
 
+const QUESTIONS_ERRORS = ["QUESTION_GEN_FAILED", "LLM_UNAVAILABLE", "STUCK"] as const;
+
 type ShortlistStatus =
   { kind: "success"; count: number } | { kind: "emptyTopN" } | { kind: "error"; status: number };
+
+type QuestionsStatus = { kind: "queued"; count: number } | { kind: "error"; status: number };
 
 const SCORE_FILTER_FIELDS = [
   ["minTotal", "filterMinTotal"],
@@ -93,6 +102,11 @@ export function Scoring({
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [shortlisting, setShortlisting] = useState(false);
   const [shortlistStatus, setShortlistStatus] = useState<ShortlistStatus | null>(null);
+  const [generatingQuestions, setGeneratingQuestions] = useState(false);
+  const [generatingAppId, setGeneratingAppId] = useState<string | null>(null);
+  const [retryingQuestionsAppId, setRetryingQuestionsAppId] = useState<string | null>(null);
+  const [questionsStatus, setQuestionsStatus] = useState<QuestionsStatus | null>(null);
+  const [questionsRetryError, setQuestionsRetryError] = useState<number | null>(null);
   // Bumped to reload the run.
   const [version, setVersion] = useState(0);
   const [pending, setPending] = useState(false);
@@ -127,6 +141,16 @@ export function Scoring({
     (data) => {
       // Only this run's results: a stale task of an older run must not reload over it.
       if ((data as { run_id: string }).run_id === runId) setVersion((v) => v + 1);
+    },
+    () => setVersion((v) => v + 1),
+  );
+  useProgressEvents(
+    "scoring.questions",
+    (data) => {
+      if ((data as { run_id: string }).run_id === runId) {
+        setVersion((v) => v + 1);
+        onActivity?.();
+      }
     },
     () => setVersion((v) => v + 1),
   );
@@ -173,6 +197,7 @@ export function Scoring({
 
   function toggleSelect(applicationId: string) {
     setShortlistStatus(null);
+    setQuestionsStatus(null);
     setSelected((current) => {
       const next = new Set(current);
       if (!next.delete(applicationId)) next.add(applicationId);
@@ -185,6 +210,56 @@ export function Scoring({
   const topN = parseTopN(topNInput);
   const shortlistPayload = buildShortlistPayload(filteredResults, selected);
   const selectedCount = shortlistPayload.applications.length;
+  const selectedQuestionIds = buildInterviewQuestionsPayload(filteredResults, selected);
+  const questionsSelectionBlocker = interviewQuestionsSelectionError(t, filteredResults, selected);
+
+  async function requestInterviewQuestions(applicationIds: string[], singleAppId?: string) {
+    if (!run || applicationIds.length === 0) return;
+    if (singleAppId) setGeneratingAppId(singleAppId);
+    else setGeneratingQuestions(true);
+    setQuestionsRetryError(null);
+    const response = await apiFetch(
+      `/api/jobs/${job.id}/scoring-runs/${run.id}/interview-questions`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ application_ids: applicationIds }),
+      },
+    );
+    if (singleAppId) setGeneratingAppId(null);
+    else setGeneratingQuestions(false);
+    if (response.status === 401) return window.location.replace("/login");
+    if (response.ok) {
+      if (!singleAppId) setSelected(new Set());
+      setQuestionsStatus({ kind: "queued", count: applicationIds.length });
+      setRunId(run.id);
+      setVersion((v) => v + 1);
+      onActivity?.();
+    } else {
+      setQuestionsStatus({ kind: "error", status: response.status });
+      if (response.status === 409) setVersion((v) => v + 1);
+    }
+  }
+
+  async function onRetryQuestions(applicationId: string) {
+    if (!run) return;
+    setRetryingQuestionsAppId(applicationId);
+    setQuestionsStatus(null);
+    const response = await apiFetch(
+      `/api/jobs/${job.id}/scoring-runs/${run.id}/results/${applicationId}/interview-questions/retry`,
+      { method: "POST" },
+    );
+    setRetryingQuestionsAppId(null);
+    if (response.status === 401) return window.location.replace("/login");
+    if (response.ok) {
+      setQuestionsRetryError(null);
+      setRunId(run.id);
+      setVersion((v) => v + 1);
+      onActivity?.();
+    } else {
+      setQuestionsRetryError(response.status);
+    }
+  }
 
   const ranks = new Map<string, number>();
   let nextRank = 1;
@@ -260,6 +335,11 @@ export function Scoring({
       {!editable && !run && <p className="text-sm">{t("notScored")}</p>}
       {retryError !== null && (
         <p role="alert">{t(retryError === 402 ? "budgetExceeded" : "retryResultFailed")}</p>
+      )}
+      {questionsRetryError !== null && (
+        <p role="alert">
+          {t(questionsRetryError === 402 ? "budgetExceeded" : "questionsRetryFailed")}
+        </p>
       )}
       {run && allResults.length > 0 && (
         <div
@@ -342,12 +422,27 @@ export function Scoring({
                 ? t("confirmShortlistCount", { count: selectedCount })
                 : t("confirmShortlist")}
             </button>
+            <button
+              type="button"
+              onClick={() => requestInterviewQuestions(selectedQuestionIds)}
+              disabled={
+                generatingQuestions ||
+                selectedQuestionIds.length === 0 ||
+                questionsSelectionBlocker !== null
+              }
+              className="button-outline"
+            >
+              {selectedQuestionIds.length > 0
+                ? t("generateQuestionsCount", { count: selectedQuestionIds.length })
+                : t("generateQuestions")}
+            </button>
             {selectedCount > 0 && (
               <button
                 type="button"
                 onClick={() => {
                   setSelected(new Set());
                   setShortlistStatus(null);
+                  setQuestionsStatus(null);
                 }}
                 className="font-medium underline"
               >
@@ -355,6 +450,11 @@ export function Scoring({
               </button>
             )}
           </div>
+          {questionsSelectionBlocker && (
+            <p role="alert" className="text-sm">
+              {questionsSelectionBlocker}
+            </p>
+          )}
           {shortlistStatus?.kind === "success" && (
             <p role="status" className="text-sm">
               {t("shortlistedSuccess", { count: shortlistStatus.count })}
@@ -368,6 +468,16 @@ export function Scoring({
           {shortlistStatus?.kind === "error" && (
             <p role="alert" className="text-sm">
               {shortlistError(t, shortlistStatus.status)}
+            </p>
+          )}
+          {questionsStatus?.kind === "queued" && (
+            <p role="status" className="text-sm">
+              {t("questionsQueued", { count: questionsStatus.count })}
+            </p>
+          )}
+          {questionsStatus?.kind === "error" && (
+            <p role="alert" className="text-sm">
+              {interviewQuestionsError(t, questionsStatus.status)}
             </p>
           )}
         </div>
@@ -385,6 +495,14 @@ export function Scoring({
           onToggleSelect={() => toggleSelect(result.application_id)}
           retrying={retryingAppId === result.application_id}
           onRetry={editable ? () => onRetryResult(result.application_id) : undefined}
+          generatingQuestions={generatingAppId === result.application_id}
+          onGenerateQuestions={
+            editable
+              ? () => requestInterviewQuestions([result.application_id], result.application_id)
+              : undefined
+          }
+          retryingQuestions={retryingQuestionsAppId === result.application_id}
+          onRetryQuestions={editable ? () => onRetryQuestions(result.application_id) : undefined}
         />
       ))}
     </section>
@@ -405,6 +523,10 @@ export function Result({
   onToggleSelect,
   retrying = false,
   onRetry,
+  generatingQuestions = false,
+  onGenerateQuestions,
+  retryingQuestions = false,
+  onRetryQuestions,
 }: {
   result: ScoreResult;
   rank?: number;
@@ -413,6 +535,10 @@ export function Result({
   onToggleSelect?: () => void;
   retrying?: boolean;
   onRetry?: () => void;
+  generatingQuestions?: boolean;
+  onGenerateQuestions?: () => void;
+  retryingQuestions?: boolean;
+  onRetryQuestions?: () => void;
 }) {
   const t = useTranslations("scoring");
   const pipelineT = useTranslations("pipeline");
@@ -563,9 +689,129 @@ export function Result({
               ))}
             </Part>
           ))}
+          <InterviewQuestionsSection
+            name={name}
+            questionSet={result.interview_questions}
+            generating={generatingQuestions}
+            onGenerate={onGenerateQuestions}
+            retrying={retryingQuestions}
+            onRetry={onRetryQuestions}
+          />
         </>
       )}
     </article>
+  );
+}
+
+function InterviewQuestionsSection({
+  name,
+  questionSet,
+  generating,
+  onGenerate,
+  retrying,
+  onRetry,
+}: {
+  name: string;
+  questionSet: InterviewQuestionSet | null;
+  generating: boolean;
+  onGenerate?: () => void;
+  retrying: boolean;
+  onRetry?: () => void;
+}) {
+  const t = useTranslations("scoring");
+  const retryable = canRetryInterviewQuestions(questionSet);
+  const errorKey = QUESTIONS_ERRORS.find((code) => code === questionSet?.error_code);
+  const showGenerateButton =
+    onGenerate !== undefined && questionSet?.status !== "PENDING" && !retryable;
+
+  if (questionSet === null && !showGenerateButton) {
+    return null;
+  }
+
+  return (
+    <div className="flex flex-col gap-3 border-t border-hairline-cloud pt-4">
+      <div className="flex flex-wrap items-center gap-3">
+        <h4 className="font-semibold">{t("questionsTitle")}</h4>
+        {showGenerateButton && (
+          <button
+            type="button"
+            disabled={generating}
+            onClick={onGenerate}
+            aria-label={t("generateQuestionsCandidate", { name })}
+            className="ml-auto button-outline"
+          >
+            {questionSet?.status === "SUCCEEDED"
+              ? t("regenerateQuestions")
+              : t("generateQuestionsOne")}
+          </button>
+        )}
+      </div>
+      {questionSet === null && <p className="text-sm">{t("questionsEmpty")}</p>}
+      {questionSet?.status === "PENDING" && (
+        <p role="status" className="text-sm">
+          {t("questionsGenerating")}
+        </p>
+      )}
+      {questionSet?.status === "FAILED" && (
+        <div className="flex flex-wrap items-center gap-3">
+          <p role="alert" className="text-sm">
+            {errorKey ? t(`questionsError.${errorKey}`) : t("questionsFailed")}
+          </p>
+          {onRetry && retryable && (
+            <button
+              type="button"
+              disabled={retrying}
+              onClick={onRetry}
+              aria-label={t("retryQuestionsCandidate", { name })}
+              className="ml-auto button-outline"
+            >
+              {t("retryQuestions")}
+            </button>
+          )}
+        </div>
+      )}
+      {questionSet?.status === "SUCCEEDED" && questionSet.questions && (
+        <ol className="flex flex-col gap-3">
+          {questionSet.questions.map((item, idx) => (
+            <li
+              key={idx}
+              className="flex flex-col gap-2 rounded-lg border border-hairline-cloud p-4 text-sm"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge>{t(`questionTarget.${item.target_type}`)}</Badge>
+                <span className="font-medium">{item.target_text}</span>
+              </div>
+              <dl className="flex flex-col gap-2">
+                <div>
+                  <dt className="text-xs font-semibold tracking-[0.2px] uppercase">
+                    {t("questionStarLabel")}
+                  </dt>
+                  <dd className="font-medium">{item.question}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs font-semibold tracking-[0.2px] uppercase">
+                    {t("questionPurposeLabel")}
+                  </dt>
+                  <dd>{item.purpose}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs font-semibold tracking-[0.2px] uppercase">
+                    {t("questionFollowUpLabel")}
+                  </dt>
+                  <dd>{item.follow_up}</dd>
+                </div>
+                <div>
+                  <dt className="text-xs font-semibold tracking-[0.2px] uppercase">
+                    {t("questionSignalsLabel")}
+                  </dt>
+                  <dd>{item.good_answer_signals}</dd>
+                </div>
+              </dl>
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
   );
 }
 

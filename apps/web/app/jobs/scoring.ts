@@ -27,6 +27,28 @@ export type TimelineEntry = {
   months: number | null;
 };
 
+export type InterviewQuestionTargetType = "GAP" | "SOFT_SKILL_CLAIM";
+
+/** One 4-part STAR interview question anchored to a Gap or Soft-Skill Claim (FR-A1.4). */
+export type InterviewQuestion = {
+  target_type: InterviewQuestionTargetType;
+  target_text: string;
+  question: string;
+  purpose: string;
+  follow_up: string;
+  good_answer_signals: string;
+};
+
+/** Outbox status and generated STAR interview questions attached to one Score Result. */
+export type InterviewQuestionSet = {
+  status: "PENDING" | "SUCCEEDED" | "FAILED";
+  model: string;
+  prompt_version: string;
+  created_at: string;
+  error_code: string | null;
+  questions: InterviewQuestion[] | null;
+};
+
 export type ScoreResult = {
   application_id: string;
   full_name: string | null;
@@ -55,6 +77,7 @@ export type ScoreResult = {
   fit_gap_report: Record<"strengths" | "gaps" | "recommendations", Claim[]> | null;
   anomalies: string[];
   error_code: string | null;
+  interview_questions: InterviewQuestionSet | null;
 };
 
 export type ScoringRun = {
@@ -93,6 +116,7 @@ export const DEFAULT_RESULT_FILTER: ResultFilter = {
 export const TOP_N_MIN = 1;
 export const TOP_N_MAX = 50;
 export const TOP_N_DEFAULT = 5;
+export const MAX_INTERVIEW_QUESTION_APPLICATIONS = 20;
 
 function parseMin(raw: string): number | null {
   if (raw.trim() === "") return null;
@@ -184,15 +208,20 @@ export function suggestTopN(results: ScoreResult[], limit: number = TOP_N_DEFAUL
     .map((result) => result.application_id);
 }
 
+function selectedScored(results: ScoreResult[], selectedIds: ReadonlySet<string>): ScoreResult[] {
+  return results.filter((r) => r.status === "SCORED" && selectedIds.has(r.application_id));
+}
+
 /** Payload for POST /api/jobs/{job_id}/applications/stage to Shortlist selected SCORED results. */
 export function buildShortlistPayload(
   results: ScoreResult[],
   selectedIds: ReadonlySet<string>,
 ): { applications: { id: string; version: number }[]; to_stage: "SHORTLISTED" } {
   return {
-    applications: results
-      .filter((r) => r.status === "SCORED" && selectedIds.has(r.application_id))
-      .map((r) => ({ id: r.application_id, version: r.version })),
+    applications: selectedScored(results, selectedIds).map((r) => ({
+      id: r.application_id,
+      version: r.version,
+    })),
     to_stage: "SHORTLISTED",
   };
 }
@@ -202,6 +231,50 @@ export function shortlistError(t: Translator<"scoring">, status: number): string
   if (status === 409) return t("shortlistConflict");
   if (status === 422) return t("shortlistReopenRequired");
   return t("shortlistFailed");
+}
+
+/** Ordered SCORED application_ids selected for interview-question generation. */
+export function buildInterviewQuestionsPayload(
+  results: ScoreResult[],
+  selectedIds: ReadonlySet<string>,
+): string[] {
+  return selectedScored(results, selectedIds).map((r) => r.application_id);
+}
+
+/** Validation blocker for an interview-question generation request, or null when valid. */
+export function interviewQuestionsSelectionError(
+  t: Translator<"scoring">,
+  results: ScoreResult[],
+  selectedIds: ReadonlySet<string>,
+): string | null {
+  const chosen = selectedScored(results, selectedIds);
+  if (chosen.length > MAX_INTERVIEW_QUESTION_APPLICATIONS) {
+    return t("questionsLimitExceeded", { max: MAX_INTERVIEW_QUESTION_APPLICATIONS });
+  }
+  if (chosen.some((r) => r.interview_questions?.status === "PENDING")) {
+    return t("questionsAlreadyPending");
+  }
+  return null;
+}
+
+/** Whether a failed interview question set can be manually retried (LLM_UNAVAILABLE or STUCK). */
+export function canRetryInterviewQuestions(iq: InterviewQuestionSet | null): boolean {
+  return (
+    iq !== null &&
+    iq.status === "FAILED" &&
+    (iq.error_code === "LLM_UNAVAILABLE" || iq.error_code === "STUCK")
+  );
+}
+
+/** Localized error message when requesting interview questions fails. */
+export function interviewQuestionsError(t: Translator<"scoring">, status: number): string {
+  if (status === 402) return t("budgetExceeded");
+  if (status === 409) return t("questionsConflict");
+  if (status === 422) {
+    return t("questionsLimitExceeded", { max: MAX_INTERVIEW_QUESTION_APPLICATIONS });
+  }
+  if (status === 503) return t("unpricedModel");
+  return t("questionsStartFailed");
 }
 
 /** Why the Job cannot be scored now, or null when it can. */

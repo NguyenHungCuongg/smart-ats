@@ -410,7 +410,37 @@
     "shortlistedSuccess": "Đã chuyển {count} ứng viên sang Shortlisted.",
     "shortlistConflict": "Danh sách ứng viên vừa thay đổi hoặc có hồ sơ không thể chuyển sang Shortlisted. Đã tải lại dữ liệu.",
     "shortlistReopenRequired": "Hồ sơ đang ở Rejected cần mở lại từng hồ sơ kèm lý do trên Kanban Board.",
-    "shortlistFailed": "Không thể chốt Shortlist. Vui lòng thử lại."
+    "shortlistFailed": "Không thể chốt Shortlist. Vui lòng thử lại.",
+    "generateQuestions": "Sinh câu hỏi phỏng vấn",
+    "generateQuestionsCount": "Sinh câu hỏi phỏng vấn ({count})",
+    "generateQuestionsOne": "Sinh câu hỏi",
+    "regenerateQuestions": "Sinh lại câu hỏi",
+    "generateQuestionsCandidate": "Sinh câu hỏi phỏng vấn cho {name}",
+    "retryQuestions": "Thử lại câu hỏi",
+    "retryQuestionsCandidate": "Thử lại sinh câu hỏi phỏng vấn cho {name}",
+    "questionsTitle": "Câu hỏi phỏng vấn",
+    "questionsEmpty": "Chưa có câu hỏi phỏng vấn cho ứng viên này.",
+    "questionsGenerating": "Đang sinh câu hỏi phỏng vấn…",
+    "questionsQueued": "Đã gửi yêu cầu sinh câu hỏi phỏng vấn cho {count} ứng viên.",
+    "questionsLimitExceeded": "Chỉ chọn tối đa {max} ứng viên mỗi lượt sinh câu hỏi phỏng vấn.",
+    "questionsAlreadyPending": "Có ứng viên đang được sinh câu hỏi phỏng vấn. Vui lòng chờ hoàn tất trước khi yêu cầu lại.",
+    "questionsConflict": "Không thể sinh câu hỏi cho các ứng viên đã chọn (có hồ sơ chưa chấm xong hoặc đang được sinh câu hỏi).",
+    "questionsStartFailed": "Không thể yêu cầu sinh câu hỏi phỏng vấn. Vui lòng thử lại.",
+    "questionsRetryFailed": "Không thể chạy lại bước sinh câu hỏi phỏng vấn.",
+    "questionsFailed": "Không sinh được câu hỏi phỏng vấn.",
+    "questionsError": {
+      "QUESTION_GEN_FAILED": "Lời gọi AI sinh câu hỏi bị lỗi hoặc kết quả không đạt hậu kiểm.",
+      "LLM_UNAVAILABLE": "Dịch vụ AI tạm thời không khả dụng.",
+      "STUCK": "Hệ thống chưa sinh được câu hỏi phỏng vấn sau nhiều lần thử."
+    },
+    "questionTarget": {
+      "GAP": "Gap",
+      "SOFT_SKILL_CLAIM": "Soft-Skill Claim"
+    },
+    "questionStarLabel": "Câu hỏi STAR",
+    "questionPurposeLabel": "Mục đích đánh giá",
+    "questionFollowUpLabel": "Góc hỏi bổ trợ",
+    "questionSignalsLabel": "Tín hiệu câu trả lời tốt"
   },
   "uploads": {
     "budgetExceeded": "Đã vượt ngân sách AI hàng tháng. Hãy liên hệ Company Admin để kiểm tra mức sử dụng.",
@@ -582,7 +612,8 @@
       "reviewersChanged": "{actor} đã cập nhật danh sách Reviewer ({count} người).",
       "cvsUploaded": "{actor} đã tải lên {count} CV.",
       "cvParseRetried": "{actor} đã chạy lại phân tích CV.",
-      "scoringRunStarted": "{actor} đã khởi chạy Scoring Run cho {count} Application."
+      "scoringRunStarted": "{actor} đã khởi chạy Scoring Run cho {count} Application.",
+      "interviewQuestionsRequested": "{actor} đã yêu cầu sinh câu hỏi phỏng vấn cho {count} Application."
     },
     "application": {
       "created": "{actor} đã tạo Application ({source}, Stage {stage}).",
@@ -590,6 +621,9 @@
       "scoreRetried": "{actor} đã chạy lại chấm điểm cho Application.",
       "scoredSucceeded": "{actor} đã chấm điểm Application (Total {score}).",
       "scoredFailed": "{actor} chấm điểm Application thất bại ({error}).",
+      "interviewQuestionsRetried": "{actor} đã chạy lại sinh câu hỏi phỏng vấn cho Application.",
+      "interviewQuestionsGenerated": "{actor} đã sinh {count} câu hỏi phỏng vấn cho Application.",
+      "interviewQuestionsFailed": "{actor} sinh câu hỏi phỏng vấn thất bại ({error}).",
       "emailSent": "{actor} đã gửi email {kind}.",
       "emailFailed": "{actor} gửi email {kind} thất bại."
     },

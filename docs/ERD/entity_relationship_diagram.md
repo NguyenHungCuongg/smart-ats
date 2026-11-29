@@ -285,14 +285,21 @@ Index `(tenant_id, email)`: tìm lời mời đang chờ của một email.
 
 ### `interview_question_sets`
 
-| Cột                   | Kiểu                       | Ghi chú                                                                |
-| --------------------- | -------------------------- | ---------------------------------------------------------------------- |
-| id                    | uuid PK                    |                                                                        |
-| tenant_id             | uuid NN                    |                                                                        |
-| score_result_id       | uuid FK → score_results NN |                                                                        |
-| questions             | jsonb NN                   | câu hỏi, mục đích, góc hỏi bổ trợ, tín hiệu trả lời tốt, gap liên quan |
-| model, prompt_version | text NN                    |                                                                        |
-| created_at            | timestamptz NN             |                                                                        |
+| Cột                    | Kiểu                       | Ghi chú                                                                                                                                                                                                                         |
+| ---------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| id                     | uuid PK                    |                                                                                                                                                                                                                                 |
+| tenant_id              | uuid NN                    |                                                                                                                                                                                                                                 |
+| score_result_id        | uuid FK → score_results NN | **UQ (`score_result_id`)** — mỗi Score Result có tối đa một bộ câu hỏi hiện hành; sinh lại sẽ ghi đè tại chỗ (FR-A1.4)                                                                                                          |
+| status                 | text NN                    | `PENDING`, `SUCCEEDED`, `FAILED`; dòng kiểu outbox (SAD §6)                                                                                                                                                                     |
+| questions              | jsonb                      | `CHECK ((status = 'SUCCEEDED') = (questions IS NOT NULL))`; danh sách câu hỏi 4 thành phần STAR (`question`, `purpose`, `follow_up`, `good_answer_signals`) kèm `target_type` (`GAP` / `SOFT_SKILL_CLAIM`) và `target_text`     |
+| model, prompt_version  | text NN                    | đóng băng model suy luận và phiên bản prompt (`INTERVIEW_QUESTIONS_PROMPT_VERSION`)                                                                                                                                             |
+| error_code             | text                       | khi `FAILED`: `QUESTION_GEN_FAILED` (lỗi tất định hoặc không đạt hậu kiểm), `LLM_UNAVAILABLE` (lỗi LLM tạm thời hết retry, FR-C2.3) hoặc `STUCK` (lượt quét hết số lần giao lại, SAD §6); hai mã sau cho phép chạy lại thủ công |
+| attempts               | int NN default 0           | số lần enqueue task sinh câu hỏi, kể cả lần đầu (SAD §6)                                                                                                                                                                        |
+| enqueued_at            | timestamptz                | lần enqueue gần nhất; lượt quét `beat` dựa vào đây để biết dòng `PENDING` bị treo (SAD §6)                                                                                                                                      |
+| created_by             | uuid FK → users NN         | người yêu cầu sinh hoặc chạy lại (nhận sự kiện SSE `scoring.questions`)                                                                                                                                                         |
+| created_at, updated_at | timestamptz NN             |                                                                                                                                                                                                                                 |
+
+`UNIQUE (tenant_id, id)` · Khóa ngoại ghép `(tenant_id, score_result_id)` → `score_results(tenant_id, id)` và `(tenant_id, created_by)` → `users(tenant_id, id)`.
 
 ---
 

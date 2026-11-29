@@ -71,6 +71,16 @@ def enqueued(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
     return sent
 
 
+@pytest.fixture(autouse=True)
+def iq_enqueued(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
+    """Interview-question tasks sent to the broker, as their arguments."""
+    sent: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        scoring_runs.generate_interview_questions, "delay", lambda *args: sent.append(args)
+    )
+    return sent
+
+
 @pytest.fixture
 async def client() -> AsyncIterator[AsyncClient]:
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -1008,3 +1018,401 @@ async def test_shortlisting_top_n_updates_stage_history_timeline_and_rejects_sta
         for r in (await latest(client, recruiter, job)).json()["results"]
     }
     assert after_conflict[app_low["id"]] == ("APPLIED", 0)
+
+
+# Personalized 4-part STAR interview questions (FR-A1.4).
+
+INTERVIEW_QUESTIONS_PAYLOAD: dict[str, Any] = {
+    "questions": [
+        {
+            "target_type": "GAP",
+            "target_text": "Thiếu PostgreSQL",
+            "question": (
+                "Hãy kể về một lần bạn phải học nhanh một hệ quản trị CSDL quan hệ mới cho dự án "
+                "gấp: bối cảnh, nhiệm vụ, cách bạn thực hiện và kết quả?"
+            ),
+            "purpose": "Đánh giá khả năng tự học và tiếp cận PostgreSQL thực tế.",
+            "follow_up": "Bạn đã tối ưu truy vấn chậm nào trong lần đó?",
+            "good_answer_signals": (
+                "Nêu rõ ngữ cảnh, tài liệu/thử nghiệm thực tế và kết quả cụ thể."
+            ),
+        },
+        {
+            "target_type": "SOFT_SKILL_CLAIM",
+            "target_text": "Làm việc nhóm",
+            "question": (
+                "Mô tả một tình huống bạn bất đồng quan điểm kỹ thuật trong nhóm: bạn đã xử lý "
+                "thế nào và kết quả ra sao?"
+            ),
+            "purpose": "Kiểm chứng kỹ năng làm việc nhóm tự khai trong CV.",
+            "follow_up": "Nếu tranh luận kéo dài ảnh hưởng tiến độ, bạn làm gì?",
+            "good_answer_signals": "Lắng nghe, dựa trên dữ liệu, chốt hành động rõ ràng.",
+        },
+    ]
+}
+
+
+async def request_questions(
+    client: AsyncClient, user: User, job_id: str, run_id: str, application_ids: list[str]
+) -> Response:
+    return await client.post(
+        f"/api/jobs/{job_id}/scoring-runs/{run_id}/interview-questions",
+        headers=user.headers,
+        json={"application_ids": application_ids},
+    )
+
+
+async def retry_questions(
+    client: AsyncClient, user: User, job_id: str, run_id: str, application_id: str
+) -> Response:
+    return await client.post(
+        f"/api/jobs/{job_id}/scoring-runs/{run_id}/results/{application_id}/interview-questions/retry",
+        headers=user.headers,
+    )
+
+
+def run_interview_questions(iq_enqueued: list[tuple[str, ...]]) -> None:
+    while iq_enqueued:
+        scoring_runs.generate_interview_questions.apply(args=iq_enqueued.pop(0)).get()
+
+
+@pytest.mark.usefixtures("redis")
+async def test_interview_questions_end_to_end_billing_audit_sse_and_idempotent_regeneration(
+    client: AsyncClient,
+    recruiter: User,
+    job: str,
+    application: dict[str, str],
+    llm: FakeLlm,
+    enqueued: list[tuple[str, ...]],
+    iq_enqueued: list[tuple[str, ...]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_id = (await start(client, recruiter, job)).json()["run_id"]
+    run_scoring(enqueued)
+
+    # Before requesting questions, interview_questions is null.
+    [before] = (await latest(client, recruiter, job)).json()["results"]
+    assert before["interview_questions"] is None
+
+    # Request interview questions -> 202, PENDING row, Job Audit Log, queued task.
+    queued = await request_questions(client, recruiter, job, run_id, [application["id"]])
+    assert queued.status_code == 202
+    assert queued.json() == {"run_id": run_id, "application_ids": [application["id"]]}
+    [score_row] = query(recruiter, "SELECT id FROM score_results")
+    assert iq_enqueued == [(str(recruiter.tenant_id), str(score_row["id"]))]
+
+    # While PENDING, requesting again is rejected with 409.
+    assert (
+        await request_questions(client, recruiter, job, run_id, [application["id"]])
+    ).status_code == 409
+
+    # Worker generates 4-part STAR questions, bills INTERVIEW_Q, records audit, emits SSE.
+    iq_llm = FakeLlm(INTERVIEW_QUESTIONS_PAYLOAD, MODEL)
+    monkeypatch.setattr(scoring_runs, "llm_from_env", lambda model, **_: {MODEL: iq_llm}[model])
+    task_args = iq_enqueued[0]
+    async with _redis().pubsub() as sub:
+        await sub.subscribe(events.channel(recruiter.tenant_id, recruiter.id))
+        assert (await sub.get_message(timeout=5) or {})["type"] == "subscribe"
+
+        run_interview_questions(iq_enqueued)
+
+        message = await sub.get_message(timeout=5)
+    assert message is not None
+    assert json.loads(message["data"]) == {
+        "event": "scoring.questions",
+        "data": {
+            "job_id": job,
+            "run_id": run_id,
+            "application_id": application["id"],
+            "status": "SUCCEEDED",
+        },
+    }
+
+    # Redelivered task is idempotent and does not call the LLM or bill again.
+    scoring_runs.generate_interview_questions.apply(args=task_args).get()
+    assert iq_llm.calls == 1
+
+    [after] = (await latest(client, recruiter, job)).json()["results"]
+    iq = after["interview_questions"]
+    assert iq is not None
+    assert (iq["status"], iq["model"], iq["prompt_version"], iq["error_code"]) == (
+        "SUCCEEDED",
+        MODEL,
+        "v1",
+        None,
+    )
+    assert iq["created_at"] is not None
+    assert iq["questions"] == INTERVIEW_QUESTIONS_PAYLOAD["questions"]
+
+    # Usage recorded under INTERVIEW_Q referencing interview_question_set.
+    [qset_row] = query(recruiter, "SELECT id FROM interview_question_sets")
+    iq_usage = query(
+        recruiter,
+        "SELECT user_id, feature, model, ref_type, ref_id FROM ai_usage_entries"
+        " WHERE feature = 'INTERVIEW_Q'",
+    )
+    assert iq_usage == [
+        {
+            "user_id": recruiter.id,
+            "feature": "INTERVIEW_Q",
+            "model": MODEL,
+            "ref_type": "interview_question_set",
+            "ref_id": qset_row["id"],
+        }
+    ]
+
+    # Audit Log recorded on Job and Application Activity Timeline.
+    job_tl = (await client.get(f"/api/jobs/{job}/timeline", headers=recruiter.headers)).json()[
+        "items"
+    ]
+    assert job_tl[0]["action"] == "job.interview_questions_requested"
+    assert job_tl[0]["after"] == {"scoring_run_id": run_id, "application_count": 1}
+
+    app_tl = (
+        await client.get(
+            f"/api/applications/{application['id']}/timeline", headers=recruiter.headers
+        )
+    ).json()["items"]
+    assert app_tl[0]["action"] == "application.interview_questions_generated"
+    assert app_tl[0]["actor_type"] == "SYSTEM"
+    assert app_tl[0]["after"] == {
+        "scoring_run_id": run_id,
+        "status": "SUCCEEDED",
+        "question_count": 2,
+    }
+
+    # Regenerating updates the existing interview_question_sets row in place (UNIQUE).
+    regen = await request_questions(client, recruiter, job, run_id, [application["id"]])
+    assert regen.status_code == 202
+    assert len(query(recruiter, "SELECT id FROM interview_question_sets")) == 1
+    run_interview_questions(iq_enqueued)
+    assert len(query(recruiter, "SELECT id FROM interview_question_sets")) == 1
+
+
+@pytest.mark.usefixtures("redis")
+async def test_interview_questions_validation_budget_model_and_archived_guards(
+    client: AsyncClient,
+    recruiter: User,
+    job: str,
+    objects: dict[str, bytes],
+    llm: FakeLlm,
+    enqueued: list[tuple[str, ...]],
+    iq_enqueued: list[tuple[str, ...]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scored_app = add_application(recruiter, objects, job)
+    pending_app = add_application(recruiter, objects, job)
+    run_id = (await start(client, recruiter, job)).json()["run_id"]
+    tasks = {args[2]: args for args in enqueued}
+    scoring_runs.score_application.apply(args=tasks[scored_app["id"]]).get()
+
+    # Empty, duplicates, or > 20 application_ids -> 422.
+    assert (await request_questions(client, recruiter, job, run_id, [])).status_code == 422
+    assert (
+        await request_questions(
+            client, recruiter, job, run_id, [scored_app["id"], scored_app["id"]]
+        )
+    ).status_code == 422
+    too_many = [str(uuid.uuid4()) for _ in range(21)]
+    assert (await request_questions(client, recruiter, job, run_id, too_many)).status_code == 422
+
+    # Unknown run or Application not in run -> 404.
+    assert (
+        await request_questions(client, recruiter, job, str(uuid.uuid4()), [scored_app["id"]])
+    ).status_code == 404
+    assert (
+        await request_questions(client, recruiter, job, run_id, [str(uuid.uuid4())])
+    ).status_code == 404
+
+    # Non-SCORED Application -> 409.
+    assert (
+        await request_questions(client, recruiter, job, run_id, [pending_app["id"]])
+    ).status_code == 409
+
+    # Unpriced model -> 503 without creating rows or enqueuing.
+    with monkeypatch.context() as mp:
+        mp.setenv("LLM_REASONING_MODEL", "unpriced-model")
+        assert (
+            await request_questions(client, recruiter, job, run_id, [scored_app["id"]])
+        ).status_code == 503
+
+    # Monthly AI budget exceeded -> 402 without creating rows or enqueuing.
+    from tests.test_tenancy import owner_engine
+
+    with owner_engine().begin() as conn:
+        conn.execute(
+            text("UPDATE tenants SET ai_budget_monthly_usd = 0 WHERE id = :id"),
+            {"id": recruiter.tenant_id},
+        )
+    assert (
+        await request_questions(client, recruiter, job, run_id, [scored_app["id"]])
+    ).status_code == 402
+    with owner_engine().begin() as conn:
+        conn.execute(
+            text("UPDATE tenants SET ai_budget_monthly_usd = 100 WHERE id = :id"),
+            {"id": recruiter.tenant_id},
+        )
+    assert query(recruiter, "SELECT id FROM interview_question_sets") == []
+    assert iq_enqueued == []
+
+    # Archived Job -> 409.
+    for action in ("publish", "close", "archive"):
+        await client.post(
+            f"/api/jobs/{job}/transitions", headers=recruiter.headers, json={"action": action}
+        )
+    assert (
+        await request_questions(client, recruiter, job, run_id, [scored_app["id"]])
+    ).status_code == 409
+
+
+@pytest.mark.usefixtures("redis")
+async def test_interview_questions_transient_retry_unusable_billing_and_manual_retry(
+    client: AsyncClient,
+    recruiter: User,
+    job: str,
+    application: dict[str, str],
+    llm: FakeLlm,
+    enqueued: list[tuple[str, ...]],
+    iq_enqueued: list[tuple[str, ...]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    import openai
+
+    run_id = (await start(client, recruiter, job)).json()["run_id"]
+    run_scoring(enqueued)
+
+    # 1. Deterministic UnusableResponse -> QUESTION_GEN_FAILED, billed, cannot be manually retried.
+    await request_questions(client, recruiter, job, run_id, [application["id"]])
+    monkeypatch.setattr(scoring_runs, "llm_from_env", lambda model, **_: UnusableLlm({}, MODEL))
+    run_interview_questions(iq_enqueued)
+    [failed_det] = (await latest(client, recruiter, job)).json()["results"]
+    assert failed_det["interview_questions"]["status"] == "FAILED"
+    assert failed_det["interview_questions"]["error_code"] == "QUESTION_GEN_FAILED"
+    assert failed_det["interview_questions"]["questions"] is None
+    assert (
+        len(query(recruiter, "SELECT id FROM ai_usage_entries WHERE feature = 'INTERVIEW_Q'")) == 1
+    )
+    assert (
+        await retry_questions(client, recruiter, job, run_id, application["id"])
+    ).status_code == 409
+
+    # 2. Persistent transient 503 -> exponential backoff retries -> LLM_UNAVAILABLE -> manual retry.
+    await request_questions(client, recruiter, job, run_id, [application["id"]])
+    countdowns: list[int] = []
+    task = scoring_runs.generate_interview_questions
+    monkeypatch.setattr(task, "_orig_retry", task.retry, raising=False)
+
+    def _spy_retry(*args: Any, **kwargs: Any) -> Any:
+        countdowns.append(kwargs["countdown"])
+        return task._orig_retry(*args, **kwargs)
+
+    monkeypatch.setattr(task, "retry", _spy_retry)
+
+    class TransientLlm(FakeLlm):
+        def structured(self, *args: Any, **kwargs: Any) -> Any:
+            from typing import cast
+
+            self.calls += 1
+            req = httpx.Request("POST", "https://api.openai.com/v1/responses")
+            resp = httpx.Response(503, request=req)
+            raise openai.APIStatusError("transient", response=cast(Any, resp), body=None)
+
+    transient_llm = TransientLlm({}, MODEL)
+    monkeypatch.setattr(scoring_runs, "llm_from_env", lambda model, **_: transient_llm)
+    run_interview_questions(iq_enqueued)
+    assert countdowns == [5, 15, 60]
+    assert transient_llm.calls == 4
+
+    [failed_outage] = (await latest(client, recruiter, job)).json()["results"]
+    assert (
+        failed_outage["interview_questions"]["status"],
+        failed_outage["interview_questions"]["error_code"],
+    ) == ("FAILED", "LLM_UNAVAILABLE")
+
+    # Manual retry succeeds, records application.interview_questions_retried, and completes.
+    from app import ai
+
+    await _redis().delete(*ai.breaker_keys())
+    monkeypatch.setattr(
+        scoring_runs,
+        "llm_from_env",
+        lambda model, **_: FakeLlm(INTERVIEW_QUESTIONS_PAYLOAD, MODEL),
+    )
+    retried = await retry_questions(client, recruiter, job, run_id, application["id"])
+    assert retried.status_code == 202
+    assert retried.json()["interview_questions"]["status"] == "PENDING"
+    run_interview_questions(iq_enqueued)
+    [recovered] = (await latest(client, recruiter, job)).json()["results"]
+    assert recovered["interview_questions"]["status"] == "SUCCEEDED"
+    assert len(recovered["interview_questions"]["questions"]) == 2
+
+    app_tl = (
+        await client.get(
+            f"/api/applications/{application['id']}/timeline", headers=recruiter.headers
+        )
+    ).json()["items"]
+    assert [entry["action"] for entry in app_tl[:2]] == [
+        "application.interview_questions_generated",
+        "application.interview_questions_retried",
+    ]
+
+
+@pytest.mark.cross_tenant
+@pytest.mark.usefixtures("redis")
+async def test_other_tenant_cannot_request_retry_or_run_interview_questions(
+    client: AsyncClient,
+    recruiter: User,
+    job: str,
+    application: dict[str, str],
+    llm: FakeLlm,
+    enqueued: list[tuple[str, ...]],
+    iq_enqueued: list[tuple[str, ...]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_id = (await start(client, recruiter, job)).json()["run_id"]
+    run_scoring(enqueued)
+    other = make_user()
+
+    assert (
+        await request_questions(client, other, job, run_id, [application["id"]])
+    ).status_code == 404
+
+    await request_questions(client, recruiter, job, run_id, [application["id"]])
+    [(_, score_result_id)] = iq_enqueued
+
+    # Worker invoked under another tenant touches nothing.
+    other_llm = FakeLlm(INTERVIEW_QUESTIONS_PAYLOAD, MODEL)
+    monkeypatch.setattr(scoring_runs, "llm_from_env", lambda model, **_: other_llm)
+    scoring_runs.generate_interview_questions.apply(
+        args=(str(other.tenant_id), score_result_id)
+    ).get()
+    assert other_llm.calls == 0
+
+    # Other tenant cannot retry even after failure.
+    query(
+        recruiter,
+        "UPDATE interview_question_sets SET status = 'FAILED', error_code = 'LLM_UNAVAILABLE'"
+        " RETURNING id",
+    )
+    assert (await retry_questions(client, other, job, run_id, application["id"])).status_code == 404
+
+
+def test_agent_allowed_actions_includes_interview_questions_requested(recruiter: User) -> None:
+    from app import audit
+
+    assert "job.interview_questions_requested" in audit.AGENT_ALLOWED_ACTIONS
+    job_id = uuid.uuid4()
+    with tenant_session(recruiter.tenant_id) as session:
+        audit.record(
+            session,
+            actor_type="AGENT",
+            actor_user_id=recruiter.id,
+            action="job.interview_questions_requested",
+            entity_id=job_id,
+            after={"scoring_run_id": str(uuid.uuid4()), "application_count": 2},
+        )
+    rows = query(
+        recruiter, "SELECT action, actor_type FROM audit_logs WHERE entity_id = :id", id=job_id
+    )
+    assert rows == [{"action": "job.interview_questions_requested", "actor_type": "AGENT"}]
