@@ -766,3 +766,241 @@ async def test_report_missing_a_fit_gap_part_fails_the_result_and_is_billed(
         {"feature": "EMBEDDING"},
         {"feature": "SCORING"},
     ]
+
+
+@pytest.mark.usefixtures("redis")
+async def test_latest_ranks_results_by_total_score_with_stage_version_and_anomalies(
+    client: AsyncClient,
+    recruiter: User,
+    job: str,
+    objects: dict[str, bytes],
+    enqueued: list[tuple[str, ...]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def scored_with_grade(grade: int) -> dict[str, Any]:
+        return SCORED | {
+            "technical": SCORED["technical"] | {"grade": grade},
+            "soft_skills": SCORED["soft_skills"] | {"grade": grade},
+            "experience": SCORED["experience"] | {"grade": grade},
+        }
+
+    # Seven Applications: distinct scores, a score tie, a PENDING row, and two FAILED rows
+    # sharing a timestamp.
+    low = add_application(recruiter, objects, job)
+    high = add_application(recruiter, objects, job)
+    tie_older = add_application(recruiter, objects, job)
+    tie_newer = add_application(recruiter, objects, job)
+    pending_row = add_application(recruiter, objects, job)
+    failed_1 = add_application(recruiter, objects, job, b"%PDF-1.7\n damaged-1")
+    failed_2 = add_application(recruiter, objects, job, b"%PDF-1.7\n damaged-2")
+
+    # Deterministic created_at values to exercise secondary and tertiary tie-breakers.
+    for app_row, ts in (
+        (low, "2026-11-01T08:00:00Z"),
+        (high, "2026-11-01T09:00:00Z"),
+        (tie_older, "2026-11-01T10:00:00Z"),
+        (tie_newer, "2026-11-01T11:00:00Z"),
+        (pending_row, "2026-11-02T12:00:00Z"),
+        (failed_1, "2026-11-02T10:00:00Z"),
+        (failed_2, "2026-11-02T10:00:00Z"),
+    ):
+        query(
+            recruiter,
+            "UPDATE applications SET created_at = :ts WHERE id = :id RETURNING id",
+            ts=ts,
+            id=app_row["id"],
+        )
+
+    # Set anomalies on the scored CV of `low` and empty anomalies on `high`; leave others with
+    # NULL blind_profile.
+    anomalies_low = [
+        "Khoảng trống việc làm 14 tháng (01/2022 – 03/2023)",
+        "Trùng mốc thời gian 2021",
+    ]
+    query(
+        recruiter,
+        "UPDATE cv_documents SET blind_profile = CAST(:bp AS jsonb) WHERE id = :id RETURNING id",
+        bp=json.dumps({"anomalies": anomalies_low}),
+        id=low["cv_document_id"],
+    )
+    query(
+        recruiter,
+        "UPDATE cv_documents SET blind_profile = CAST(:bp AS jsonb) WHERE id = :id RETURNING id",
+        bp=json.dumps({"anomalies": []}),
+        id=high["cv_document_id"],
+    )
+
+    # Move `high` to SCREENING so stage and version differ from defaults.
+    moved = await client.patch(
+        f"/api/applications/{high['id']}/stage",
+        headers=recruiter.headers,
+        json={"to_stage": "SCREENING", "version": 0},
+    )
+    assert moved.status_code == 200
+
+    await start(client, recruiter, job)
+    tasks = {args[2]: args for args in enqueued}
+
+    # Replace `low`'s current CV after the run started; anomalies must still come from the
+    # scored CV.
+    replacement = add_application(recruiter, objects, make_job(recruiter, objects))
+    query(
+        recruiter,
+        "UPDATE cv_documents SET blind_profile = CAST(:bp AS jsonb) WHERE id = :id RETURNING id",
+        bp=json.dumps({"anomalies": ["Bất thường ở CV mới"]}),
+        id=replacement["cv_document_id"],
+    )
+    query(
+        recruiter,
+        "UPDATE applications SET cv_document_id = :cv WHERE id = :id RETURNING id",
+        cv=replacement["cv_document_id"],
+        id=low["id"],
+    )
+
+    grades_by_app = {
+        low["id"]: 2,
+        high["id"]: 5,
+        tie_older["id"]: 4,
+        tie_newer["id"]: 4,
+    }
+    for app_id, grade in grades_by_app.items():
+        fake = FakeLlm(scored_with_grade(grade), MODEL)
+        monkeypatch.setattr(
+            scoring_runs, "llm_from_env", lambda model, _f=fake, **_: {MODEL: _f}[model]
+        )
+        scoring_runs.score_application.apply(args=tasks[app_id]).get()
+
+    # Run the two FAILED tasks; leave `pending_row` PENDING.
+    scoring_runs.score_application.apply(args=tasks[failed_1["id"]]).get()
+    scoring_runs.score_application.apply(args=tasks[failed_2["id"]]).get()
+
+    run = (await latest(client, recruiter, job)).json()
+    failed_ordered = sorted([failed_1["id"], failed_2["id"]])
+    expected_order = [
+        high["id"],
+        tie_newer["id"],
+        tie_older["id"],
+        low["id"],
+        pending_row["id"],
+        *failed_ordered,
+    ]
+    assert [r["application_id"] for r in run["results"]] == expected_order
+
+    by_id = {r["application_id"]: r for r in run["results"]}
+    assert (
+        by_id[high["id"]]["stage"],
+        by_id[high["id"]]["version"],
+        by_id[high["id"]]["anomalies"],
+    ) == (
+        "SCREENING",
+        1,
+        [],
+    )
+    assert (
+        by_id[low["id"]]["stage"],
+        by_id[low["id"]]["version"],
+        by_id[low["id"]]["anomalies"],
+    ) == (
+        "APPLIED",
+        0,
+        anomalies_low,
+    )
+    assert by_id[pending_row["id"]]["anomalies"] == []
+
+
+@pytest.mark.usefixtures("redis")
+async def test_shortlisting_top_n_updates_stage_history_timeline_and_rejects_stale_version(
+    client: AsyncClient,
+    recruiter: User,
+    job: str,
+    objects: dict[str, bytes],
+    enqueued: list[tuple[str, ...]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app_low = add_application(recruiter, objects, job)
+    app_mid = add_application(recruiter, objects, job)
+    app_top = add_application(recruiter, objects, job)
+
+    await start(client, recruiter, job)
+    tasks = {args[2]: args for args in enqueued}
+    for app_row, grade in ((app_low, 2), (app_mid, 4), (app_top, 5)):
+        fake = FakeLlm(
+            SCORED
+            | {
+                "technical": SCORED["technical"] | {"grade": grade},
+                "soft_skills": SCORED["soft_skills"] | {"grade": grade},
+                "experience": SCORED["experience"] | {"grade": grade},
+            },
+            MODEL,
+        )
+        monkeypatch.setattr(
+            scoring_runs, "llm_from_env", lambda model, _f=fake, **_: {MODEL: _f}[model]
+        )
+        scoring_runs.score_application.apply(args=tasks[app_row["id"]]).get()
+
+    ranked = (await latest(client, recruiter, job)).json()["results"]
+    assert [r["application_id"] for r in ranked] == [app_top["id"], app_mid["id"], app_low["id"]]
+
+    # Shortlist Top 2 using the {application_id, version} returned by latest.
+    top_two = [{"id": r["application_id"], "version": r["version"]} for r in ranked[:2]]
+    shortlist = await client.post(
+        f"/api/jobs/{job}/applications/stage",
+        headers=recruiter.headers,
+        json={"applications": top_two, "to_stage": "SHORTLISTED"},
+    )
+    assert shortlist.status_code == 200
+    assert {m["id"]: (m["stage"], m["version"]) for m in shortlist.json()} == {
+        app_top["id"]: ("SHORTLISTED", 1),
+        app_mid["id"]: ("SHORTLISTED", 1),
+    }
+
+    # Latest run now reflects the new Stage and incremented version.
+    refreshed = {
+        r["application_id"]: (r["stage"], r["version"])
+        for r in (await latest(client, recruiter, job)).json()["results"]
+    }
+    assert refreshed == {
+        app_top["id"]: ("SHORTLISTED", 1),
+        app_mid["id"]: ("SHORTLISTED", 1),
+        app_low["id"]: ("APPLIED", 0),
+    }
+
+    # Stage history and Activity Timeline record the Shortlist transition.
+    for app_id in (app_top["id"], app_mid["id"]):
+        history_res = await client.get(
+            f"/api/applications/{app_id}/stage-history", headers=recruiter.headers
+        )
+        assert history_res.status_code == 200
+        assert [(h["from_stage"], h["to_stage"], h["changed_by"]) for h in history_res.json()][
+            -1
+        ] == ("APPLIED", "SHORTLISTED", str(recruiter.id))
+
+        timeline_res = await client.get(
+            f"/api/applications/{app_id}/timeline", headers=recruiter.headers
+        )
+        assert timeline_res.status_code == 200
+        assert any(
+            item["action"] == "application.stage_changed"
+            and item["before"] == {"stage": "APPLIED"}
+            and item["after"] == {"stage": "SHORTLISTED"}
+            for item in timeline_res.json()["items"]
+        )
+
+    # Stale version conflict returns 409 without mutating app_low.
+    stale = await client.post(
+        f"/api/jobs/{job}/applications/stage",
+        headers=recruiter.headers,
+        json={
+            "applications": [
+                {"id": app_low["id"], "version": 0},
+                {"id": app_top["id"], "version": 0},
+            ],
+            "to_stage": "SHORTLISTED",
+        },
+    )
+    assert stale.status_code == 409
+    after_conflict = {
+        r["application_id"]: (r["stage"], r["version"])
+        for r in (await latest(client, recruiter, job)).json()["results"]
+    }
+    assert after_conflict[app_low["id"]] == ("APPLIED", 0)

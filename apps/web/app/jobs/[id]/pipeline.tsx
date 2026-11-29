@@ -34,6 +34,7 @@ export function Pipeline({
   onApplications,
   onActivity,
   activityVersion = 0,
+  syncVersion = 0,
 }: {
   jobId: string;
   /** Whether cards may move: not for a Reviewer, nor on an archived Job. */
@@ -44,6 +45,8 @@ export function Pipeline({
   onActivity?: () => void;
   /** Bumped by sibling sections (e.g. scoring retry) to refresh an open Application Timeline. */
   activityVersion?: number;
+  /** Bumped by sibling sections (e.g. Shortlist confirmation) to reload the Kanban Board. */
+  syncVersion?: number;
 }) {
   const t = useTranslations("pipeline");
   const [cards, setCards] = useState<Card[] | null>(null);
@@ -67,7 +70,7 @@ export function Pipeline({
       setCards(list);
       onApplications(list.length);
     });
-  }, [jobId, version, onApplications]);
+  }, [jobId, version, syncVersion, onApplications]);
   useEffect(() => {
     if (selectedAppId)
       activityRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });

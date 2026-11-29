@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 
 from app import ai, audit, events, outbox, storage, usage
 from app.jobs import JobReader, LockedJob, Weights
+from app.pipeline import Stage
 from app.worker import tenant_task
 from smart_ats_scoring.embedding import Embedder, EmbeddingResult, embedder_from_env, threshold
 from smart_ats_scoring.extraction import ExtractionError, extract_text
@@ -39,6 +40,21 @@ router = APIRouter(prefix="/api/jobs")
 _RUNNING = "r.status = 'RUNNING'"
 
 
+_SCORE_RESULT_SELECT = (
+    "SELECT s.application_id, c.full_name, a.stage, a.version, s.status, s.cv_document_id,"
+    "  a.cv_document_id AS current_cv_document_id, s.technical_score,"
+    "  s.soft_skills_score, s.experience_score, s.total_score, s.must_have_coverage,"
+    "  s.must_have_detail, s.experience_detail, s.rubric_grades, s.fit_gap_report,"
+    "  s.grounding_rate,"
+    "  CASE WHEN jsonb_typeof(d.blind_profile->'anomalies') = 'array'"
+    "    THEN d.blind_profile->'anomalies' ELSE CAST('[]' AS jsonb) END AS anomalies,"
+    "  s.error_code"
+    " FROM score_results s JOIN applications a ON a.id = s.application_id"
+    "  JOIN candidates c ON c.id = a.candidate_id"
+    "  JOIN cv_documents d ON d.id = s.cv_document_id"
+)
+
+
 class RunCreated(BaseModel):
     run_id: uuid.UUID
 
@@ -46,6 +62,8 @@ class RunCreated(BaseModel):
 class ScoreResult(BaseModel):
     application_id: uuid.UUID
     full_name: str | None
+    stage: Stage
+    version: int
     status: Literal["PENDING", "SCORED", "FAILED"]
     # The CV scored, and the Application's CV now: they differ once a new CV replaced it.
     cv_document_id: uuid.UUID
@@ -62,6 +80,7 @@ class ScoreResult(BaseModel):
     rubric_grades: dict[str, Any] | None
     fit_gap_report: dict[str, Any] | None
     grounding_rate: float | None
+    anomalies: list[str]
     error_code: str | None
 
 
@@ -240,16 +259,7 @@ async def retry_result(
     )
     refreshed = (
         await auth.db.execute(
-            text(
-                "SELECT s.application_id, c.full_name, s.status, s.cv_document_id,"
-                "  a.cv_document_id AS current_cv_document_id, s.technical_score,"
-                "  s.soft_skills_score, s.experience_score, s.total_score,"
-                "  s.must_have_coverage, s.must_have_detail, s.experience_detail,"
-                "  s.rubric_grades, s.fit_gap_report, s.grounding_rate, s.error_code"
-                " FROM score_results s JOIN applications a ON a.id = s.application_id"
-                "  JOIN candidates c ON c.id = a.candidate_id"
-                " WHERE s.id = :id"
-            ),
+            text(f"{_SCORE_RESULT_SELECT} WHERE s.id = :id"),
             {"id": row.id},
         )
     ).one()
@@ -275,14 +285,9 @@ async def latest(job_id: uuid.UUID, auth: JobReader) -> ScoringRun:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "The Job has no Scoring Run")
     results = await auth.db.execute(
         text(
-            "SELECT s.application_id, c.full_name, s.status, s.cv_document_id,"
-            "  a.cv_document_id AS current_cv_document_id, s.technical_score,"
-            "  s.soft_skills_score, s.experience_score, s.total_score, s.must_have_coverage,"
-            "  s.must_have_detail, s.experience_detail, s.rubric_grades, s.fit_gap_report,"
-            "  s.grounding_rate, s.error_code"
-            " FROM score_results s JOIN applications a ON a.id = s.application_id"
-            "  JOIN candidates c ON c.id = a.candidate_id"
-            " WHERE s.scoring_run_id = :run_id ORDER BY a.created_at DESC"
+            f"{_SCORE_RESULT_SELECT}"
+            " WHERE s.scoring_run_id = :run_id"
+            " ORDER BY s.total_score DESC NULLS LAST, a.created_at DESC, s.application_id"
         ),
         {"run_id": run.id},
     )

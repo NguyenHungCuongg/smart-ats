@@ -4,8 +4,9 @@ import { expect, test } from "vitest";
 
 import type { Locale } from "../../../i18n/locale";
 import { CATALOGS } from "../../../i18n/messages";
-import type { ScoreResult } from "../scoring";
-import { Result } from "./scoring";
+import type { Job } from "../criteria";
+import type { ScoreResult, ScoringRun } from "../scoring";
+import { Result, Scoring } from "./scoring";
 
 const claim = { text: "Python vững", evidence: [], grounded: true };
 const axis = { reason: "theo rubric", evidence: [], grounded: true, grade: 4 };
@@ -14,6 +15,8 @@ const axis = { reason: "theo rubric", evidence: [], grounded: true, grade: 4 };
 const v0: ScoreResult = {
   application_id: "app-1",
   full_name: "Nguyễn Văn An",
+  stage: "APPLIED",
+  version: 0,
   status: "SCORED",
   cv_document_id: "cv-1",
   current_cv_document_id: "cv-1",
@@ -26,6 +29,7 @@ const v0: ScoreResult = {
   experience_detail: null,
   rubric_grades: { technical: axis, soft_skills: axis, experience: axis },
   fit_gap_report: { strengths: [claim], gaps: [claim], recommendations: [claim] },
+  anomalies: [],
   error_code: null,
 };
 
@@ -144,4 +148,161 @@ test("shows Retry scoring button only on editable FAILED results with LLM_UNAVAI
     </NextIntlClientProvider>,
   );
   expect(scoredHtml).not.toContain("Retry scoring");
+});
+
+const SAMPLE_JOB: Job = {
+  id: "job-1",
+  title: "Backend Engineer",
+  level: "MID",
+  department: "Engineering",
+  location: "HCMC",
+  work_mode: "HYBRID",
+  status: "PUBLISHED",
+  parse_status: "SUCCEEDED",
+  parse_error: null,
+  criteria: {
+    skills: [{ name: "Python", must_have: true }],
+    min_years_experience: 3,
+    education: null,
+    responsibilities: [],
+    salary_range: null,
+  },
+  verification: null,
+  weights: { technical: 55, soft_skills: 15, experience: 30 },
+  criteria_confirmed_at: "2026-11-01T08:00:00Z",
+  apply_deadline: null,
+  public_apply_enabled: false,
+  public_slug: null,
+};
+
+const SAMPLE_RUN: ScoringRun = {
+  id: "run-1",
+  status: "PARTIAL",
+  running: false,
+  weights: { technical: 55, soft_skills: 15, experience: 30 },
+  model: "gpt-4.1-mini",
+  created_at: "2026-11-28T09:00:00Z",
+  completed_at: "2026-11-28T09:02:00Z",
+  results: [
+    {
+      ...v1,
+      application_id: "app-top",
+      full_name: "Trần Minh Quân",
+      stage: "SCREENING",
+      version: 2,
+      total_score: 88,
+      anomalies: [],
+    },
+    {
+      ...v1,
+      application_id: "app-anomaly",
+      full_name: "Lê Thị Mai",
+      stage: "APPLIED",
+      version: 0,
+      total_score: 74,
+      anomalies: ["Khoảng trống việc làm 14 tháng (01/2022 – 03/2023)"],
+    },
+    {
+      ...v1,
+      application_id: "app-pending",
+      full_name: "Phạm Văn Bình",
+      stage: "APPLIED",
+      version: 0,
+      status: "PENDING",
+      technical_score: null,
+      soft_skills_score: null,
+      experience_score: null,
+      total_score: null,
+      must_have_coverage: null,
+      must_have_detail: null,
+      experience_detail: null,
+      rubric_grades: null,
+      fit_gap_report: null,
+      anomalies: [],
+    },
+  ],
+};
+
+const renderScoring = (
+  locale: Locale,
+  { editable, job = SAMPLE_JOB }: { editable: boolean; job?: Job },
+) =>
+  renderToStaticMarkup(
+    <NextIntlClientProvider locale={locale} messages={CATALOGS[locale]}>
+      <Scoring job={job} editable={editable} applications={3} initialRun={SAMPLE_RUN} />
+    </NextIntlClientProvider>,
+  );
+
+test("Result shows rank, Stage badge, verbatim anomalies, and checkbox only when selectable", () => {
+  const withAnomalies = renderToStaticMarkup(
+    <NextIntlClientProvider locale="vi" messages={CATALOGS.vi}>
+      <Result
+        result={SAMPLE_RUN.results[1]}
+        rank={2}
+        selectable={true}
+        selected={true}
+        onToggleSelect={() => {}}
+      />
+    </NextIntlClientProvider>,
+  );
+  expect(withAnomalies).toContain("#2");
+  expect(withAnomalies).toContain("Applied");
+  expect(withAnomalies).toContain("1 bất thường");
+  expect(withAnomalies).toContain("Cờ bất thường trong CV");
+  expect(withAnomalies).toContain("Khoảng trống việc làm 14 tháng (01/2022 – 03/2023)");
+  expect(withAnomalies).toContain('type="checkbox"');
+  expect(withAnomalies).toContain('aria-label="Chọn Lê Thị Mai"');
+
+  const withoutAnomaliesEn = renderToStaticMarkup(
+    <NextIntlClientProvider locale="en" messages={CATALOGS.en}>
+      <Result result={SAMPLE_RUN.results[0]} rank={1} selectable={false} />
+    </NextIntlClientProvider>,
+  );
+  expect(withoutAnomaliesEn).toContain("#1");
+  expect(withoutAnomaliesEn).toContain("Screening");
+  expect(withoutAnomaliesEn).not.toContain("CV anomalies");
+  expect(withoutAnomaliesEn).not.toContain('type="checkbox"');
+});
+
+test("Scoring shows ranking, filters, Top N controls, checkboxes, and Confirm Shortlist for Recruiter", () => {
+  const viHtml = renderScoring("vi", { editable: true });
+  expect(viHtml).toContain("Lọc bảng xếp hạng");
+  expect(viHtml).toContain("Total từ");
+  expect(viHtml).toContain("Technical Fit từ");
+  expect(viHtml).toContain("Soft-Skill Claims từ");
+  expect(viHtml).toContain("Experience Fit từ");
+  expect(viHtml).toContain("Must-have Coverage từ (%)");
+  expect(viHtml).toContain("Cờ bất thường");
+  expect(viHtml).toContain("Gợi ý Top N");
+  expect(viHtml).toContain("Chọn Top 5");
+  expect(viHtml).toContain("Chốt Shortlist");
+  expect(viHtml).toContain("#1");
+  expect(viHtml).toContain("#2");
+  expect(viHtml).toContain('aria-label="Chọn Trần Minh Quân"');
+  expect(viHtml).toContain('aria-label="Chọn Lê Thị Mai"');
+  // PENDING result has no checkbox
+  expect(viHtml).not.toContain('aria-label="Chọn Phạm Văn Bình"');
+
+  const enHtml = renderScoring("en", { editable: true });
+  expect(enHtml).toContain("Filter ranking");
+  expect(enHtml).toContain("Min Total");
+  expect(enHtml).toContain("Min Must-have Coverage (%)");
+  expect(enHtml).toContain("Suggest Top N");
+  expect(enHtml).toContain("Select Top 5");
+  expect(enHtml).toContain("Confirm Shortlist");
+});
+
+test("Scoring shows ranking and filters but hides selection, Top N, and Shortlist for Reviewer or ARCHIVED Job", () => {
+  for (const job of [SAMPLE_JOB, { ...SAMPLE_JOB, status: "ARCHIVED" as const }]) {
+    const html = renderScoring("en", { editable: false, job });
+    expect(html).toContain("Filter ranking");
+    expect(html).toContain("#1");
+    expect(html).toContain("Screening");
+    expect(html).toContain("1 anomaly");
+    expect(html).toContain("Khoảng trống việc làm 14 tháng (01/2022 – 03/2023)");
+    expect(html).not.toContain('type="checkbox"');
+    expect(html).not.toContain("Suggest Top N");
+    expect(html).not.toContain("Select Top 5");
+    expect(html).not.toContain("Confirm Shortlist");
+  }
 });
