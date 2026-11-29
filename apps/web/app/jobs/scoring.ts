@@ -212,16 +212,27 @@ function selectedScored(results: ScoreResult[], selectedIds: ReadonlySet<string>
   return results.filter((r) => r.status === "SCORED" && selectedIds.has(r.application_id));
 }
 
-/** Payload for POST /api/jobs/{job_id}/applications/stage to Shortlist selected SCORED results. */
+/** True when at least one SCORED result is selected and every selected one can move to SHORTLISTED. */
+export function canConfirmShortlist(
+  results: ScoreResult[],
+  selectedIds: ReadonlySet<string>,
+): boolean {
+  const chosen = selectedScored(results, selectedIds);
+  return chosen.length > 0 && chosen.every(canShortlist);
+}
+
+/** Payload for POST /api/jobs/{job_id}/applications/stage to Shortlist eligible selected results. */
 export function buildShortlistPayload(
   results: ScoreResult[],
   selectedIds: ReadonlySet<string>,
 ): { applications: { id: string; version: number }[]; to_stage: "SHORTLISTED" } {
   return {
-    applications: selectedScored(results, selectedIds).map((r) => ({
-      id: r.application_id,
-      version: r.version,
-    })),
+    applications: selectedScored(results, selectedIds)
+      .filter(canShortlist)
+      .map((r) => ({
+        id: r.application_id,
+        version: r.version,
+      })),
     to_stage: "SHORTLISTED",
   };
 }

@@ -21,6 +21,7 @@ import {
   type TimelineEntry,
   buildInterviewQuestionsPayload,
   buildShortlistPayload,
+  canConfirmShortlist,
   canRetryInterviewQuestions,
   filterResults,
   hasActiveFilter,
@@ -208,6 +209,7 @@ export function Scoring({
   const allResults = run?.results ?? [];
   const filteredResults = filterResults(allResults, filter);
   const topN = parseTopN(topNInput);
+  const shortlistEligible = canConfirmShortlist(filteredResults, selected);
   const shortlistPayload = buildShortlistPayload(filteredResults, selected);
   const selectedCount = shortlistPayload.applications.length;
   const selectedQuestionIds = buildInterviewQuestionsPayload(filteredResults, selected);
@@ -415,7 +417,7 @@ export function Scoring({
             <button
               type="button"
               onClick={onConfirmShortlist}
-              disabled={shortlisting || selectedCount === 0}
+              disabled={shortlisting || !shortlistEligible}
               className="button-outline"
             >
               {selectedCount > 0
@@ -436,7 +438,7 @@ export function Scoring({
                 ? t("generateQuestionsCount", { count: selectedQuestionIds.length })
                 : t("generateQuestions")}
             </button>
-            {selectedCount > 0 && (
+            {selectedQuestionIds.length > 0 && (
               <button
                 type="button"
                 onClick={() => {

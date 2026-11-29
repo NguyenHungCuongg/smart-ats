@@ -9,6 +9,7 @@ import {
   type ScoreResult,
   buildInterviewQuestionsPayload,
   buildShortlistPayload,
+  canConfirmShortlist,
   canRetryInterviewQuestions,
   canShortlist,
   clampTopN,
@@ -224,14 +225,24 @@ test("suggestTopN picks up to N SCORED results in active non-SHORTLISTED stages 
   expect(suggestTopN(results, 0)).toEqual(["applied-1"]);
 });
 
-test("buildShortlistPayload preserves ranked order with version and shortlistError localizes status", () => {
+test("buildShortlistPayload and canConfirmShortlist enforce shortlist eligibility and shortlistError localizes status", () => {
   const results: ScoreResult[] = [
-    makeResult({ application_id: "a1", version: 2 }),
-    makeResult({ application_id: "a2", version: 5 }),
+    makeResult({ application_id: "a1", version: 2, stage: "APPLIED" }),
+    makeResult({ application_id: "a2", version: 5, stage: "SCREENING" }),
     makeResult({ application_id: "a3", status: "PENDING", version: 0, total_score: null }),
+    makeResult({ application_id: "a4", version: 1, stage: "SHORTLISTED" }),
+    makeResult({ application_id: "a5", version: 3, stage: "HIRED" }),
+    makeResult({ application_id: "a6", version: 4, stage: "REJECTED" }),
   ];
 
-  expect(buildShortlistPayload(results, new Set(["a2", "a1", "a3"]))).toEqual({
+  expect(canConfirmShortlist(results, new Set())).toBe(false);
+  expect(canConfirmShortlist(results, new Set(["a1", "a2"]))).toBe(true);
+  expect(canConfirmShortlist(results, new Set(["a4"]))).toBe(false);
+  expect(canConfirmShortlist(results, new Set(["a1", "a4"]))).toBe(false);
+  expect(canConfirmShortlist(results, new Set(["a1", "a5"]))).toBe(false);
+  expect(canConfirmShortlist(results, new Set(["a1", "a6"]))).toBe(false);
+
+  expect(buildShortlistPayload(results, new Set(["a2", "a1", "a3", "a4"]))).toEqual({
     applications: [
       { id: "a1", version: 2 },
       { id: "a2", version: 5 },
