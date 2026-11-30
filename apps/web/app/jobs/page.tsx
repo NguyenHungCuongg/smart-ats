@@ -9,6 +9,7 @@ import { Badge } from "../badge";
 import { useRole } from "../session";
 import type { Level } from "./criteria";
 import { JOB_STATUSES, type JobStatus } from "./lifecycle";
+import { Uploads } from "./[id]/uploads";
 
 type JobSummary = {
   id: string;
@@ -106,6 +107,7 @@ export default function JobsPage() {
             </table>
           </div>
         )}
+        {role && role !== "REVIEWER" && <Uploads jobId={null} />}
       </div>
     </main>
   );

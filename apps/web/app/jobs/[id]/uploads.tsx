@@ -24,10 +24,17 @@ const ITEM_ERRORS = [
 
 const ACCEPT = ".pdf,.docx";
 
-/** Upload CVs into the Job as Upload Batches (FR-A1.2) and follow their parses; the Kanban
- * Board shows the Applications they create. Only for those who may write to the Job. */
-export function Uploads({ jobId, onActivity }: { jobId: string; onActivity?: () => void }) {
+/** Upload CVs into a Job or directly into the Talent Pool (`jobId = null`, FR-A1.2) and follow
+ * their parses. Only for Company Admins and Recruiters (and non-archived Jobs when job-scoped). */
+export function Uploads({
+  jobId = null,
+  onActivity,
+}: {
+  jobId?: string | null;
+  onActivity?: () => void;
+}) {
   const t = useTranslations("uploads");
+  const basePath = jobId ? `/api/jobs/${jobId}/uploads` : "/api/talent-pool/uploads";
   const [batches, setBatches] = useState<Batch[]>([]);
   // Bumped to reload the batches.
   const [version, setVersion] = useState(0);
@@ -41,13 +48,14 @@ export function Uploads({ jobId, onActivity }: { jobId: string; onActivity?: () 
   const [refused, setRefused] = useState<{ status: number; detail: unknown } | null>(null);
 
   useEffect(() => {
-    apiFetch(`/api/jobs/${jobId}/uploads`).then(async (r) => r.ok && setBatches(await r.json()));
-  }, [jobId, version]);
+    apiFetch(basePath).then(async (r) => r.ok && setBatches(await r.json()));
+  }, [basePath, version]);
   // Each finished item moves its batch's x/y on (NFR-USE-02).
   useProgressEvents(
     "upload.item",
     (data) => {
-      if ((data as { job_id: string }).job_id === jobId) setVersion((v) => v + 1);
+      const eventJobId = (data as { job_id: string | null }).job_id;
+      if ((jobId ?? null) === (eventJobId ?? null)) setVersion((v) => v + 1);
     },
     () => setVersion((v) => v + 1),
   );
@@ -58,7 +66,7 @@ export function Uploads({ jobId, onActivity }: { jobId: string; onActivity?: () 
     for (const file of batch) body.append("files", file);
     body.set("consent_confirmed", String(consent));
     setPending(true);
-    const response = await apiFetch(`/api/jobs/${jobId}/uploads`, { method: "POST", body });
+    const response = await apiFetch(basePath, { method: "POST", body });
     setPending(false);
     if (response.status === 401) {
       window.location.replace("/login");
@@ -97,7 +105,7 @@ export function Uploads({ jobId, onActivity }: { jobId: string; onActivity?: () 
 
   async function retryFailed(itemId: string) {
     setRetryingId(itemId);
-    const response = await apiFetch(`/api/jobs/${jobId}/uploads/items/${itemId}/retry`, {
+    const response = await apiFetch(`${basePath}/items/${itemId}/retry`, {
       method: "POST",
     });
     setRetryingId(null);
@@ -113,7 +121,12 @@ export function Uploads({ jobId, onActivity }: { jobId: string; onActivity?: () 
 
   return (
     <section className="flex flex-col gap-4 border-t border-hairline-cloud pt-6">
-      <h2 className="heading-display text-2xl font-semibold">{t("title")}</h2>
+      <div className="flex flex-col gap-1">
+        <h2 className="heading-display text-2xl font-semibold">
+          {jobId ? t("title") : t("talentPoolTitle")}
+        </h2>
+        {!jobId && <p className="text-sm">{t("talentPoolDesc")}</p>}
+      </div>
       <form onSubmit={onSubmit} className="flex flex-col gap-3">
         <label
           onDragOver={(e) => {

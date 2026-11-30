@@ -10,7 +10,7 @@ from fastapi.dependencies.models import Dependant
 from fastapi.routing import APIRoute
 from httpx import ASGITransport, AsyncClient, Response
 
-from app import channels, jobs, pipeline, scoring_runs, uploads
+from app import channels, jobs, pipeline, rediscovery, scoring_runs, uploads
 from app.main import app
 from tests.test_jobs import CONFIRMATION, User, make_user
 from tests.test_scoring_runs import make_job, query
@@ -257,6 +257,11 @@ WRITES: dict[str, tuple[str, str, dict[str, Any]]] = {
         {},
     ),
     "publish channel post": ("POST", "/channel-posts", {"json": {"message": "Job text"}}),
+    "add rediscovery candidates": (
+        "POST",
+        "/rediscovery/applications",
+        {"json": {"candidate_ids": [str(uuid.uuid4())]}},
+    ),
 }
 
 
@@ -305,7 +310,7 @@ def test_every_write_under_a_job_takes_a_writer_dependency() -> None:
     }
     routes = {
         (method, route.path): route
-        for module in (jobs, uploads, scoring_runs, pipeline)
+        for module in (jobs, uploads, rediscovery, scoring_runs, pipeline)
         for route in module.router.routes
         if isinstance(route, APIRoute)
         for method in route.methods or ()

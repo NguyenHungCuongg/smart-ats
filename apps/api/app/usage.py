@@ -116,6 +116,37 @@ def record(
     )
 
 
+async def arecord(
+    db: AsyncSession,
+    user_id: UUID | None,
+    feature: FeatureName,
+    usage: Usage,
+    ref_type: str,
+    ref_id: UUID,
+) -> None:
+    """Async counterpart to `record` for API routes that invoke a model directly."""
+    await db.execute(
+        text(
+            "INSERT INTO ai_usage_entries (tenant_id, user_id, feature, model, input_tokens,"
+            "  output_tokens, cached_tokens, cost_usd, ref_type, ref_id)"
+            " VALUES (:tenant_id, :user_id, :feature, :model, :input_tokens,"
+            "  :output_tokens, :cached_tokens, :cost_usd, :ref_type, :ref_id)"
+        ),
+        {
+            "tenant_id": db.info["tenant_id"],
+            "user_id": user_id,
+            "feature": feature,
+            "model": usage.model,
+            "input_tokens": usage.input_tokens,
+            "output_tokens": usage.output_tokens,
+            "cached_tokens": usage.cached_tokens,
+            "cost_usd": cost(usage),
+            "ref_type": ref_type,
+            "ref_id": ref_id,
+        },
+    )
+
+
 async def estimate_cost(db: AsyncSession, planned_calls: Mapping[FeatureName, int]) -> Decimal:
     """Estimate USD cost of planned_calls from the tenant's 30-day per-feature ledger average,
     falling back to DEFAULT_COST_PER_CALL_USD when a feature has no recent history."""
@@ -171,6 +202,60 @@ async def check_budget(db: AsyncSession, planned_calls: Mapping[FeatureName, int
     estimated = await estimate_cost(db, planned_calls)
     # ponytail: tasks already enqueued in another request are not in ai_usage_entries yet, so two
     # near-simultaneous requests can pass this check and exceed monthly budget by one batch.
+    if spent + estimated > budget:
+        raise HTTPException(
+            status.HTTP_402_PAYMENT_REQUIRED,
+            {"code": "AI_BUDGET_EXCEEDED", "message": "Monthly AI budget exceeded"},
+        )
+
+
+def estimate_cost_sync(session: Session, planned_calls: Mapping[FeatureName, int]) -> Decimal:
+    """Sync counterpart to `estimate_cost` for Celery workers and Agent domain services."""
+    active = {feature: calls for feature, calls in planned_calls.items() if calls > 0}
+    if not active:
+        return Decimal(0)
+    for feature in active:
+        _ = DEFAULT_COST_PER_CALL_USD[feature]
+
+    rows = session.execute(
+        text(
+            "SELECT feature, avg(cost_usd) AS avg_cost"
+            " FROM ai_usage_entries"
+            " WHERE created_at >= now() - interval '30 days'"
+            "  AND feature = ANY(:features)"
+            " GROUP BY feature"
+        ),
+        {"features": list(active)},
+    ).all()
+    averages = {row.feature: Decimal(row.avg_cost) for row in rows if row.avg_cost is not None}
+    return sum(
+        (
+            averages.get(feature, DEFAULT_COST_PER_CALL_USD[feature]) * calls
+            for feature, calls in active.items()
+        ),
+        Decimal(0),
+    )
+
+
+def check_budget_sync(session: Session, planned_calls: Mapping[FeatureName, int]) -> None:
+    """Sync counterpart to `check_budget`; raises 402 AI_BUDGET_EXCEEDED if over budget."""
+    _, month_start, month_end = _month_bounds_utc(None)
+    row = session.execute(
+        text(
+            "SELECT"
+            "  (SELECT ai_budget_monthly_usd FROM tenants) AS budget_usd,"
+            "  ("
+            "    SELECT coalesce(sum(cost_usd), 0)"
+            "    FROM ai_usage_entries"
+            "    WHERE created_at >= :month_start"
+            "      AND created_at < :month_end"
+            "  ) AS spent_usd"
+        ),
+        {"month_start": month_start, "month_end": month_end},
+    ).one()
+    budget = Decimal(row.budget_usd)
+    spent = Decimal(row.spent_usd)
+    estimated = estimate_cost_sync(session, planned_calls)
     if spent + estimated > budget:
         raise HTTPException(
             status.HTTP_402_PAYMENT_REQUIRED,

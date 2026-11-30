@@ -21,6 +21,7 @@ import { Activity } from "./activity";
 import { MetadataForm, StatusActions } from "./lifecycle";
 import { Pipeline } from "./pipeline";
 import { PublicApplySection } from "./public-apply";
+import { Rediscovery } from "./rediscovery";
 import { Reviewers } from "./reviewers";
 import { Scoring } from "./scoring";
 import { JobAdSection } from "./share";
@@ -129,6 +130,18 @@ export default function JobPage({ params }: PageProps<"/jobs/[id]">) {
             {editable && <Reviewers jobId={id} onSaved={() => setActivityVersion((v) => v + 1)} />}
             {/* CVs go into any Job; only scoring needs confirmed criteria. */}
             {editable && <Uploads jobId={id} onActivity={() => setActivityVersion((v) => v + 1)} />}
+            {/* FR-A1.6 / RBAC: visible to Company Admins and Recruiters; hidden from Reviewers. */}
+            {role !== "REVIEWER" && (
+              <Rediscovery
+                job={job}
+                editable={editable}
+                onAdded={() => {
+                  setPipelineVersion((v) => v + 1);
+                  setScoringVersion((v) => v + 1);
+                  setActivityVersion((v) => v + 1);
+                }}
+              />
+            )}
             <Pipeline
               jobId={id}
               editable={editable}

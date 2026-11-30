@@ -21,8 +21,9 @@ from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app import ai, audit, events, outbox, storage, usage
-from app.jobs import MANAGERS, MAX_DOCUMENT_BYTES, JobManager, JobReader, JobWriter
+from app import ai, audit, events, outbox, rediscovery, storage, usage
+from app.auth import Auth
+from app.jobs import MANAGERS, MAX_DOCUMENT_BYTES, JobManager, JobReader, JobWriter, Recruiter
 from app.worker import tenant_task
 from smart_ats_scoring import parsing
 from smart_ats_scoring.extraction import ExtractionError, document_type, extract_text
@@ -44,6 +45,7 @@ Dedupe = Literal["EXISTING_CANDIDATE", "CV_REPLACED", "ALREADY_APPLIED"]
 RejectReason = Literal["TOO_LARGE", "UNSUPPORTED_TYPE"]
 
 router = APIRouter(prefix="/api/jobs")
+talent_pool_router = APIRouter(prefix="/api/talent-pool")
 
 
 class UploadCreated(BaseModel):
@@ -92,14 +94,13 @@ class ApplicationWithContact(Application):
     email: str | None
 
 
-@router.post("/{job_id}/uploads", status_code=status.HTTP_202_ACCEPTED)
-async def create(
-    job_id: uuid.UUID,
-    auth: JobWriter,
+async def _create_batch(
+    auth: Auth,
+    job_id: uuid.UUID | None,
     files: list[UploadFile],
-    consent_confirmed: Annotated[bool, Form()],
+    consent_confirmed: bool,
 ) -> UploadCreated:
-    """CVs into a Job as one Upload Batch; each file's parse runs on queue llm."""
+    """Validate, store, and enqueue one Upload Batch into a Job or directly into the Talent Pool."""
     if not consent_confirmed:
         # FR-A1.2: the Recruiter attests the Candidate's consent or another lawful basis.
         raise HTTPException(
@@ -171,19 +172,41 @@ async def create(
                 )
             ).scalar_one()
         )
-    await audit.arecord(
-        auth.db,
-        actor_type="USER",
-        actor_user_id=auth.user_id,
-        action="job.cvs_uploaded",
-        entity_id=job_id,
-        after={"upload_batch_id": str(batch_id), "file_count": len(files)},
-        ip=auth.ip,
-    )
+    if job_id is not None:
+        await audit.arecord(
+            auth.db,
+            actor_type="USER",
+            actor_user_id=auth.user_id,
+            action="job.cvs_uploaded",
+            entity_id=job_id,
+            after={"upload_batch_id": str(batch_id), "file_count": len(files)},
+            ip=auth.ip,
+        )
     outbox.enqueue_after_commit(
         auth.db, parse_cv, *[(str(auth.tenant_id), str(item_id)) for item_id in item_ids]
     )
     return UploadCreated(batch_id=batch_id, item_ids=item_ids)
+
+
+@router.post("/{job_id}/uploads", status_code=status.HTTP_202_ACCEPTED)
+async def create(
+    job_id: uuid.UUID,
+    auth: JobWriter,
+    files: list[UploadFile],
+    consent_confirmed: Annotated[bool, Form()],
+) -> UploadCreated:
+    """CVs into a Job as one Upload Batch; each file's parse runs on queue llm."""
+    return await _create_batch(auth, job_id, files, consent_confirmed)
+
+
+@talent_pool_router.post("/uploads", status_code=status.HTTP_202_ACCEPTED)
+async def create_talent_pool_upload(
+    auth: Recruiter,
+    files: list[UploadFile],
+    consent_confirmed: Annotated[bool, Form()],
+) -> UploadCreated:
+    """CVs directly into the Talent Pool (job_id = NULL, no Applications created, FR-A1.2)."""
+    return await _create_batch(auth, None, files, consent_confirmed)
 
 
 def _reject(code: int, message: str, files: list[tuple[UploadFile, RejectReason]]) -> NoReturn:
@@ -197,17 +220,21 @@ def _reject(code: int, message: str, files: list[tuple[UploadFile, RejectReason]
     )
 
 
-@router.post("/{job_id}/uploads/items/{item_id}/retry", status_code=status.HTTP_202_ACCEPTED)
-async def retry_item(job_id: uuid.UUID, item_id: uuid.UUID, auth: JobWriter) -> UploadItem:
-    """Re-enqueue one failed upload item whose failure was a transient AI outage."""
+async def _retry_upload_item(
+    auth: Auth, job_id: uuid.UUID | None, item_id: uuid.UUID
+) -> UploadItem:
+    where_job = "b.job_id = :job_id" if job_id is not None else "b.job_id IS NULL"
+    params: dict[str, Any] = {"item_id": item_id}
+    if job_id is not None:
+        params["job_id"] = job_id
     item = (
         await auth.db.execute(
             text(
                 "SELECT i.id, i.batch_id, i.status, i.error_code"
                 " FROM upload_batch_items i JOIN upload_batches b ON b.id = i.batch_id"
-                " WHERE i.id = :item_id AND b.job_id = :job_id FOR UPDATE OF i"
+                f" WHERE i.id = :item_id AND {where_job} FOR UPDATE OF i"
             ),
-            {"item_id": item_id, "job_id": job_id},
+            params,
         )
     ).one_or_none()
     if item is None:
@@ -233,29 +260,41 @@ async def retry_item(job_id: uuid.UUID, item_id: uuid.UUID, auth: JobWriter) -> 
         ),
         {"batch_id": item.batch_id},
     )
-    await audit.arecord(
-        auth.db,
-        actor_type="USER",
-        actor_user_id=auth.user_id,
-        action="job.cv_parse_retried",
-        entity_id=job_id,
-        before={"status": item.status, "error_code": item.error_code},
-        after={
-            "upload_batch_id": str(item.batch_id),
-            "item_id": str(item_id),
-            "status": "PENDING",
-            "error_code": None,
-        },
-        ip=auth.ip,
-    )
+    if job_id is not None:
+        await audit.arecord(
+            auth.db,
+            actor_type="USER",
+            actor_user_id=auth.user_id,
+            action="job.cv_parse_retried",
+            entity_id=job_id,
+            before={"status": item.status, "error_code": item.error_code},
+            after={
+                "upload_batch_id": str(item.batch_id),
+                "item_id": str(item_id),
+                "status": "PENDING",
+                "error_code": None,
+            },
+            ip=auth.ip,
+        )
     outbox.enqueue_after_commit(auth.db, parse_cv, (str(auth.tenant_id), str(item_id)))
     return UploadItem(**updated._mapping)
 
 
-@router.get("/{job_id}/uploads")
-async def list_batches(job_id: uuid.UUID, auth: JobManager) -> list[UploadBatch]:
-    """The Job's Upload Batches, newest first, with their progress and their items in the order
-    sent, each with its failure or dedupe outcome."""
+@router.post("/{job_id}/uploads/items/{item_id}/retry", status_code=status.HTTP_202_ACCEPTED)
+async def retry_item(job_id: uuid.UUID, item_id: uuid.UUID, auth: JobWriter) -> UploadItem:
+    """Re-enqueue one failed upload item whose failure was a transient AI outage."""
+    return await _retry_upload_item(auth, job_id, item_id)
+
+
+@talent_pool_router.post("/uploads/items/{item_id}/retry", status_code=status.HTTP_202_ACCEPTED)
+async def retry_talent_pool_item(item_id: uuid.UUID, auth: Recruiter) -> UploadItem:
+    """Re-enqueue one failed Talent Pool upload item whose failure was a transient AI outage."""
+    return await _retry_upload_item(auth, None, item_id)
+
+
+async def _list_upload_batches(auth: Auth, job_id: uuid.UUID | None) -> list[UploadBatch]:
+    where_job = "b.job_id = :job_id" if job_id is not None else "b.job_id IS NULL"
+    params: dict[str, Any] = {"job_id": job_id} if job_id is not None else {}
     rows = await auth.db.execute(
         text(
             "SELECT b.id, b.status, b.created_at, count(*) AS total,"
@@ -265,11 +304,24 @@ async def list_batches(job_id: uuid.UUID, auth: JobManager) -> list[UploadBatch]
             "    'status', i.status, 'dedupe', i.dedupe, 'error_code', i.error_code,"
             "    'error_message', i.error_message) ORDER BY i.id) AS items"
             " FROM upload_batches b JOIN upload_batch_items i ON i.batch_id = b.id"
-            " WHERE b.job_id = :job_id GROUP BY b.id ORDER BY b.created_at DESC, b.id DESC"
+            f" WHERE {where_job} GROUP BY b.id ORDER BY b.created_at DESC, b.id DESC"
         ),
-        {"job_id": job_id},
+        params,
     )
     return [UploadBatch(**row._mapping) for row in rows]
+
+
+@router.get("/{job_id}/uploads")
+async def list_batches(job_id: uuid.UUID, auth: JobManager) -> list[UploadBatch]:
+    """The Job's Upload Batches, newest first, with their progress and their items in the order
+    sent, each with its failure or dedupe outcome."""
+    return await _list_upload_batches(auth, job_id)
+
+
+@talent_pool_router.get("/uploads")
+async def list_talent_pool_batches(auth: Recruiter) -> list[UploadBatch]:
+    """Talent Pool Upload Batches (job_id IS NULL), newest first."""
+    return await _list_upload_batches(auth, None)
 
 
 @router.get("/{job_id}/applications")
@@ -332,6 +384,34 @@ def parse_cv(tenant_id: uuid.UUID, session: Session, item_id: str) -> None:
         if isinstance(parsed, tuple):
             finish_item(session, item, "FAILED", error=parsed)
             return
+        blind = parsing.blind_profile(parsed.data)
+        embedding_literal: str | None = None
+        embedding_model: str | None = None
+        embedded_result = None
+        try:
+            embedded = rediscovery.embed_blind_profile(session, tenant_id, blind)
+        except TaskPredicate:
+            raise
+        except Exception as e:
+            if is_transient_error(e):
+                log.warning(
+                    "transient error embedding CV upload item %s: %s", item.id, type(e).__name__
+                )
+                code = ai.retry_transient_error(e)
+                finish_item(
+                    session,
+                    item,
+                    "FAILED",
+                    error=(code, "the AI service is temporarily unavailable"),
+                )
+                return
+            log.exception("embedding CV upload item %s failed", item.id)
+            finish_item(
+                session, item, "FAILED", error=("PARSE_FAILED", "the CV could not be parsed")
+            )
+            return
+        if embedded is not None:
+            embedding_literal, embedding_model, embedded_result = embedded
         contact = parsed.data["contact"]
         email = (contact["email"] or "").strip()
         # ON CONFLICT: a parse running alongside with the same email finds this Candidate, and
@@ -358,10 +438,11 @@ def parse_cv(tenant_id: uuid.UUID, session: Session, item_id: str) -> None:
             text(
                 "INSERT INTO cv_documents (tenant_id, candidate_id, storage_key, file_name,"
                 "  mime_type, sha256, parse_status, parsed_profile, blind_profile,"
-                "  field_verification, parser_model, parsed_at)"
+                "  field_verification, embedding, embedding_model, parser_model, parsed_at)"
                 " VALUES (:tenant_id, :candidate_id, :key, :file_name, :mime_type, :sha256,"
                 "  'PARSED', CAST(:parsed AS jsonb), CAST(:blind AS jsonb),"
-                "  CAST(:verification AS jsonb), :model, now()) RETURNING id"
+                "  CAST(:verification AS jsonb), CAST(:embedding AS vector), :embedding_model,"
+                "  :model, now()) RETURNING id"
             ),
             {
                 "tenant_id": tenant_id,
@@ -372,12 +453,18 @@ def parse_cv(tenant_id: uuid.UUID, session: Session, item_id: str) -> None:
                 "mime_type": MIME_TYPES[item.storage_key.rsplit(".", 1)[1]],
                 "sha256": sha256,
                 "parsed": json.dumps(parsed.data),
-                "blind": json.dumps(parsing.blind_profile(parsed.data)),
+                "blind": json.dumps(blind),
                 "verification": json.dumps(parsed.verification),
+                "embedding": embedding_literal,
+                "embedding_model": embedding_model,
                 "model": parsed.usage.model,
             },
         ).scalar_one()
         usage.record(session, item.created_by, "CV_PARSE", parsed.usage, "cv_document", cv_id)
+        if embedded_result is not None:
+            usage.record(
+                session, item.created_by, "EMBEDDING", embedded_result.usage, "cv_document", cv_id
+            )
     else:
         # ponytail: this item's copy of the file stays in storage; the retention sweep must
         # delete upload_batch_items.storage_key objects too, not only CV Documents'.
@@ -387,52 +474,56 @@ def parse_cv(tenant_id: uuid.UUID, session: Session, item_id: str) -> None:
             {"id": candidate_id},
         )
 
-    # An Application already there moves to this CV and keeps its stage; with this same CV,
-    # nothing changes and no row comes back.
-    application = session.execute(
-        text(
-            "INSERT INTO applications (tenant_id, job_id, candidate_id, cv_document_id, source,"
-            "  stage) VALUES (:tenant_id, :job_id, :candidate_id, :cv_id, 'UPLOAD', 'APPLIED')"
-            " ON CONFLICT (job_id, candidate_id) DO UPDATE"
-            "  SET cv_document_id = EXCLUDED.cv_document_id, updated_at = now()"
-            "  WHERE applications.cv_document_id <> EXCLUDED.cv_document_id"
-            " RETURNING id, old.id IS NOT NULL AS existed"
-        ),
-        {
-            "tenant_id": tenant_id,
-            "job_id": item.job_id,
-            "candidate_id": candidate_id,
-            "cv_id": cv_id,
-        },
-    ).one_or_none()
     dedupe: Dedupe | None
-    if application is None:
-        dedupe = "ALREADY_APPLIED"
-    elif application.existed:
-        dedupe = "CV_REPLACED"
-    else:
+    if item.job_id is None:
+        # Talent Pool upload (job_id IS NULL): creates Candidate & CV Document, no Application.
         dedupe = "EXISTING_CANDIDATE" if existing_candidate else None
-        # Its creation opens its Stage history (FR-A3.2), by whoever uploaded the CV.
-        session.execute(
+    else:
+        # An Application already there moves to this CV and keeps its stage; with this same CV,
+        # nothing changes and no row comes back.
+        application = session.execute(
             text(
-                "INSERT INTO application_stage_history (tenant_id, application_id, to_stage,"
-                "  changed_by) VALUES (:tenant_id, :id, 'APPLIED', :user_id)"
+                "INSERT INTO applications (tenant_id, job_id, candidate_id, cv_document_id, source,"
+                "  stage) VALUES (:tenant_id, :job_id, :candidate_id, :cv_id, 'UPLOAD', 'APPLIED')"
+                " ON CONFLICT (job_id, candidate_id) DO UPDATE"
+                "  SET cv_document_id = EXCLUDED.cv_document_id, updated_at = now()"
+                "  WHERE applications.cv_document_id <> EXCLUDED.cv_document_id"
+                " RETURNING id, old.id IS NOT NULL AS existed"
             ),
-            {"tenant_id": tenant_id, "id": application.id, "user_id": item.created_by},
-        )
-        audit.record(
-            session,
-            actor_type="USER",
-            actor_user_id=item.created_by,
-            action="application.created",
-            entity_id=application.id,
-            after={
-                "source": "UPLOAD",
-                "candidate_id": str(candidate_id),
-                "cv_document_id": str(cv_id),
-                "stage": "APPLIED",
+            {
+                "tenant_id": tenant_id,
+                "job_id": item.job_id,
+                "candidate_id": candidate_id,
+                "cv_id": cv_id,
             },
-        )
+        ).one_or_none()
+        if application is None:
+            dedupe = "ALREADY_APPLIED"
+        elif application.existed:
+            dedupe = "CV_REPLACED"
+        else:
+            dedupe = "EXISTING_CANDIDATE" if existing_candidate else None
+            # Its creation opens its Stage history (FR-A3.2), by whoever uploaded the CV.
+            session.execute(
+                text(
+                    "INSERT INTO application_stage_history (tenant_id, application_id, to_stage,"
+                    "  changed_by) VALUES (:tenant_id, :id, 'APPLIED', :user_id)"
+                ),
+                {"tenant_id": tenant_id, "id": application.id, "user_id": item.created_by},
+            )
+            audit.record(
+                session,
+                actor_type="USER",
+                actor_user_id=item.created_by,
+                action="application.created",
+                entity_id=application.id,
+                after={
+                    "source": "UPLOAD",
+                    "candidate_id": str(candidate_id),
+                    "cv_document_id": str(cv_id),
+                    "stage": "APPLIED",
+                },
+            )
     finish_item(session, item, "SUCCEEDED", cv_id=cv_id, dedupe=dedupe)
 
 
@@ -502,5 +593,9 @@ def finish_item(
         session,
         item.created_by,
         "upload.item",
-        {"job_id": str(item.job_id), "item_id": str(item.id), "status": status},
+        {
+            "job_id": str(item.job_id) if item.job_id is not None else None,
+            "item_id": str(item.id),
+            "status": status,
+        },
     )
