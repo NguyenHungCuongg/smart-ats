@@ -420,7 +420,9 @@ async def confirm_criteria(job_id: uuid.UUID, body: CriteriaConfirmation, auth: 
             "  weight_technical = :technical, weight_soft_skills = :soft_skills,"
             "  weight_experience = :experience, criteria_confirmed_at = now(), updated_at = now(),"
             # The Recruiter has reviewed every field, so nothing stays flagged Needs review.
-            "  criteria_verification = NULL"
+            # Clear any cached criteria embedding so Rediscovery refreshes it on next query.
+            "  criteria_verification = NULL,"
+            "  criteria_embedding = NULL, criteria_embedding_model = NULL"
             " WHERE id = :id"
         ),
         {
@@ -485,6 +487,8 @@ async def change_metadata(job_id: uuid.UUID, body: MetadataChange, auth: LockedJ
         }
         # The column names are MetadataChange's own fields, never the client's text.
         assignments = ", ".join(f"{column} = :{column}" for column in changes)
+        if {"title", "level"} & set(diff):
+            assignments += ", criteria_embedding = NULL, criteria_embedding_model = NULL"
         await auth.db.execute(
             text(f"UPDATE jobs SET {assignments}, updated_at = now() WHERE id = :id"),
             {"id": job_id, **changes},

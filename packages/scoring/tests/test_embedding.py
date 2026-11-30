@@ -6,8 +6,18 @@ from typing import Any
 
 import pytest
 
-from smart_ats_scoring import embedding, pricing
-from smart_ats_scoring.embedding import GeminiEmbedder, OpenAiEmbedder, embedder_from_env
+from smart_ats_scoring import embedding, parsing, pricing
+from smart_ats_scoring.embedding import (
+    DIMENSIONS,
+    EmbeddingResult,
+    GeminiEmbedder,
+    OpenAiEmbedder,
+    TextEmbedding,
+    cv_embedding_text,
+    embed_text,
+    embedder_from_env,
+    job_embedding_text,
+)
 from smart_ats_scoring.llm import GEMINI_MAX_RETRIES, Usage
 
 
@@ -157,3 +167,145 @@ def test_embedder_from_env_preserves_defaults_and_accepts_max_retries(
         embedder_from_env("test-embedding", max_retries=0).client.max_retries  # type: ignore[attr-defined]
         == 0
     )
+
+
+def test_job_embedding_text_includes_structured_criteria_fields() -> None:
+    text = job_embedding_text(
+        {
+            "title": "Senior Backend Engineer",
+            "level": "SENIOR",
+            "skills": [
+                {"name": "Python", "must_have": True},
+                {"name": "PostgreSQL", "must_have": True},
+                {"name": "Docker", "must_have": False},
+            ],
+            "min_years_experience": 3.5,
+            "education": "Đại học CNTT",
+            "responsibilities": ["Thiết kế API", "Tối ưu truy vấn SQL"],
+        }
+    )
+
+    assert "Senior Backend Engineer" in text
+    assert "SENIOR" in text
+    assert "Must-have skills: Python, PostgreSQL" in text
+    assert "Nice-to-have skills: Docker" in text
+    assert "3.5" in text
+    assert "Đại học CNTT" in text
+    assert "Thiết kế API" in text
+    assert "Tối ưu truy vấn SQL" in text
+
+
+def test_job_embedding_text_preserves_zero_years_and_skips_empty_fields() -> None:
+    text = job_embedding_text(
+        {
+            "title": "Backend Intern",
+            "level": "INTERN",
+            "skills": [],
+            "min_years_experience": 0,
+            "education": None,
+            "responsibilities": ["", "   "],
+        }
+    )
+
+    assert "Backend Intern" in text
+    assert "INTERN" in text
+    assert "Minimum years of experience: 0" in text
+    assert "Must-have" not in text
+    assert "Education" not in text
+    assert "Responsibilities" not in text
+    assert job_embedding_text({}) == ""
+
+
+def test_cv_embedding_text_excludes_all_pii_from_blind_and_raw_profiles() -> None:
+    raw_profile = {
+        "contact": {
+            "full_name": "Nguyễn Thị Minh Châu",
+            "email": "chau.nguyen@example.com",
+            "phone": "0909876543",
+            "links": ["https://github.com/minhchau", "https://linkedin.com/in/minhchau"],
+        },
+        "work_history": [
+            {
+                "company": "VietTech",
+                "title": "Backend Developer",
+                "start": "03/2021",
+                "end": "nay",
+                "responsibilities": ["Xây dựng dịch vụ FastAPI"],
+                "achievements": [
+                    (
+                        "Nguyễn Thị Minh Châu đạt giải nhân viên xuất sắc; "
+                        "liên hệ chau.nguyen@example.com"
+                    ),
+                    "Mã nguồn tại https://github.com/minhchau, hotline 0909876543",
+                ],
+            }
+        ],
+        "skills": {
+            "hard": ["Python", "PostgreSQL"],
+            "soft": ["Giao tiếp"],
+            "tools": ["Docker", "Redis"],
+            "languages": ["English"],
+        },
+        "education": [
+            {
+                "institution": "ĐH CNTT",
+                "degree": "Cử nhân Khoa học Máy tính",
+                "start": "2017",
+                "end": "2021",
+            }
+        ],
+        "certifications": ["AWS Solutions Architect"],
+        "anomalies": ["Khoảng trống 2020"],
+    }
+
+    for candidate_profile in (raw_profile, parsing.blind_profile(raw_profile)):
+        text = cv_embedding_text(candidate_profile)
+        assert "Backend Developer" in text
+        assert "VietTech" in text
+        assert "Xây dựng dịch vụ FastAPI" in text
+        assert "Python, PostgreSQL" in text
+        assert "Giao tiếp" in text
+        assert "Docker, Redis" in text
+        assert "English" in text
+        assert "Cử nhân Khoa học Máy tính" in text
+        assert "ĐH CNTT" in text
+        assert "AWS Solutions Architect" in text
+        # FR-C2.4: no contact or identity details leak into the embedded text.
+        for secret in (
+            "Nguyễn Thị Minh Châu",
+            "chau.nguyen@example.com",
+            "0909876543",
+            "https://github.com/minhchau",
+            "https://linkedin.com/in/minhchau",
+        ):
+            assert secret not in text
+
+
+def test_embed_text_returns_1536_dim_vector_and_usage() -> None:
+    vec = [0.001 * i for i in range(DIMENSIONS)]
+
+    class FakeEmbedder:
+        model = "test-embedding"
+
+        def embed(self, texts: list[str]) -> EmbeddingResult:
+            assert texts == ["Title: Backend Engineer"]
+            return EmbeddingResult([vec], Usage(self.model, 12, 0, 0))
+
+    result = embed_text("Title: Backend Engineer", FakeEmbedder())
+
+    assert result == TextEmbedding(vector=vec, usage=Usage("test-embedding", 12, 0, 0))
+    assert len(result.vector) == DIMENSIONS
+
+
+def test_embed_text_rejects_empty_text_or_wrong_dimensions() -> None:
+    class WrongDimEmbedder:
+        model = "test-embedding"
+
+        def embed(self, texts: list[str]) -> EmbeddingResult:
+            return EmbeddingResult([[1.0, 0.0]], Usage(self.model, 2, 0, 0))
+
+    with pytest.raises(ValueError, match="empty"):
+        embed_text("   ", WrongDimEmbedder())
+
+    with pytest.raises(RuntimeError, match="expected 1536"):
+        embed_text("Backend", WrongDimEmbedder())

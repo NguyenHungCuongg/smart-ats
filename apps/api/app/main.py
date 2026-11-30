@@ -12,6 +12,7 @@ from app import (
     members,
     pipeline,
     readiness,
+    rediscovery,
     scoring_runs,
     uploads,
     usage,
@@ -41,6 +42,8 @@ app.include_router(auth.router)
 app.include_router(events.router)
 app.include_router(jobs.router)
 app.include_router(uploads.router)
+app.include_router(uploads.talent_pool_router)
+app.include_router(rediscovery.router)
 app.include_router(scoring_runs.router)
 app.include_router(members.router)
 app.include_router(pipeline.router)

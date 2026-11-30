@@ -334,13 +334,28 @@ MATRIX: list[tuple[str, dict[str, str], list[Probe] | str]] = [
                 data={"consent_confirmed": "true"},
             ),
             call("GET", "/api/jobs/{job}/uploads"),
+            call(
+                "POST",
+                "/api/talent-pool/uploads",
+                files={"files": ("cv.pdf", b"%PDF")},
+                data={"consent_confirmed": "true"},
+            ),
+            call("GET", "/api/talent-pool/uploads"),
+            call("POST", f"/api/talent-pool/uploads/items/{uuid.uuid4()}/retry"),
         ],
     ),
-    # Rediscovery (FR-A1.6) joins this row when it is built.
     (
         "Chạy Scoring (FR-A1.3), Rediscovery (FR-A1.6)",
         {"REVIEWER": DENIED},
-        [call("POST", "/api/jobs/{job}/scoring-runs")],
+        [
+            call("POST", "/api/jobs/{job}/scoring-runs"),
+            call("GET", "/api/jobs/{job}/rediscovery"),
+            call(
+                "POST",
+                "/api/jobs/{job}/rediscovery/applications",
+                json={"candidate_ids": [str(uuid.uuid4())]},
+            ),
+        ],
     ),
     ("Kích hoạt Agent & Recruiter Decision (FR-A0)", {"REVIEWER": DENIED}, "FR-A0"),
     (

@@ -32,7 +32,7 @@ from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app import audit, emails, outbox, storage, usage
+from app import audit, emails, outbox, rediscovery, storage, usage
 from app.auth import _redis
 from app.db import async_engine, async_tenant_session
 from app.jobs import MAX_DOCUMENT_BYTES, WorkMode
@@ -387,12 +387,20 @@ def parse_cv(tenant_id: uuid.UUID, session: Session, cv_document_id: str) -> Non
         with usage.llm_slot(session, tenant_id):
             parsed = parsing.parse_cv(cv_text, llm_from_env(model))
         blind = parsing.blind_profile(parsed.data)
+        embedding_literal: str | None = None
+        embedding_model: str | None = None
+        embedded_result = None
+        embedded = rediscovery.embed_blind_profile(session, tenant_id, blind)
+        if embedded is not None:
+            embedding_literal, embedding_model, embedded_result = embedded
         session.execute(
             text(
                 "UPDATE cv_documents SET parse_status = 'PARSED',"
                 "  parsed_profile = CAST(:parsed AS jsonb),"
                 "  blind_profile = CAST(:blind AS jsonb),"
                 "  field_verification = CAST(:verification AS jsonb),"
+                "  embedding = CAST(:embedding AS vector),"
+                "  embedding_model = :embedding_model,"
                 "  parser_model = :model, parsed_at = now()"
                 " WHERE id = :id"
             ),
@@ -401,10 +409,14 @@ def parse_cv(tenant_id: uuid.UUID, session: Session, cv_document_id: str) -> Non
                 "parsed": json.dumps(parsed.data),
                 "blind": json.dumps(blind),
                 "verification": json.dumps(parsed.verification),
+                "embedding": embedding_literal,
+                "embedding_model": embedding_model,
                 "model": parsed.usage.model,
             },
         )
         usage.record(session, None, "CV_PARSE", parsed.usage, "cv_document", doc.id)
+        if embedded_result is not None:
+            usage.record(session, None, "EMBEDDING", embedded_result.usage, "cv_document", doc.id)
     except TaskPredicate:
         raise
     except Exception:

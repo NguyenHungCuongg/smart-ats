@@ -20,12 +20,12 @@ from docx import Document
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 
-from app import ai, jobs, scoring_runs, storage, uploads
+from app import ai, jobs, rediscovery, scoring_runs, storage, uploads
 from app.auth import _access_token, _redis
 from app.db import tenant_session
 from app.main import app
 from smart_ats_scoring import embedding, pricing
-from smart_ats_scoring.embedding import EmbeddingResult
+from smart_ats_scoring.embedding import DIMENSIONS, EmbeddingResult
 from smart_ats_scoring.llm import LlmResult, UnusableResponse, Usage
 from tests.test_tenancy import make_tenant, owner_engine
 
@@ -193,7 +193,8 @@ class _FakeEmbedder:
     model = EMBEDDING_MODEL
 
     def embed(self, texts: list[str]) -> EmbeddingResult:
-        return EmbeddingResult([[1.0] for _ in texts], Usage(self.model, 10, 0, 0))
+        vec = [1.0] + [0.0] * (DIMENSIONS - 1)
+        return EmbeddingResult([vec for _ in texts], Usage(self.model, 10, 0, 0))
 
 
 async def _create_job(client: AsyncClient, user: User) -> str:
@@ -217,6 +218,7 @@ async def _setup_scored_job(
     monkeypatch.setenv("EMBEDDING_MODEL", EMBEDDING_MODEL)
     monkeypatch.setattr(jobs, "llm_from_env", lambda m, **_: _ScriptedLlm([PARSED_JOB]))
     monkeypatch.setattr(uploads, "llm_from_env", lambda m, **_: _ScriptedLlm([PARSED_CV]))
+    monkeypatch.setattr(rediscovery, "embedder_from_env", lambda m, **_: _FakeEmbedder())
     monkeypatch.setattr(scoring_runs, "embedder_from_env", lambda m, **_: _FakeEmbedder())
 
     job_id = await _create_job(client, user)
@@ -317,6 +319,7 @@ async def test_transient_retry_then_succeed_across_all_three_tasks_without_dupli
     assert confirm_resp.status_code == 200
     upload_llm = _ScriptedLlm([_transient_exc(429), PARSED_CV])
     monkeypatch.setattr(uploads, "llm_from_env", lambda m, **_: upload_llm)
+    monkeypatch.setattr(rediscovery, "embedder_from_env", lambda m, **_: _FakeEmbedder())
     up_resp = await client.post(
         f"/api/jobs/{job_id}/uploads",
         headers=user.headers,
@@ -354,7 +357,8 @@ async def test_transient_retry_then_succeed_across_all_three_tasks_without_dupli
                 ).all(),
             )
         )
-    assert counts == {"JOB_PARSE": 1, "CV_PARSE": 1, "EMBEDDING": 1, "SCORING": 1}
+    # 1 EMBEDDING from uploads.parse_cv (CV Blind Profile) + 1 EMBEDDING from scoring_runs.
+    assert counts == {"JOB_PARSE": 1, "CV_PARSE": 1, "EMBEDDING": 2, "SCORING": 1}
 
 
 async def test_exhausted_transient_fails_with_llm_unavailable_and_deterministic_does_not_retry(

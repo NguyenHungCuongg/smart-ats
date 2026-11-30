@@ -126,6 +126,7 @@ Index `(tenant_id, email)`: tìm lời mời đang chờ của một email.
 | criteria_verification                                   | jsonb                    | `VERIFIED` hoặc `NEEDS_REVIEW` cho từng trường đã parse (FR-A1.1)                                                                                                                                                                                            |
 | criteria_confirmed_at                                   | timestamptz              | chỉ được chấm điểm khi đã có giá trị; `CHECK (criteria_confirmed_at IS NULL OR criteria IS NOT NULL)`                                                                                                                                                        |
 | criteria_embedding                                      | vector(1536)             | dùng cho Rediscovery                                                                                                                                                                                                                                         |
+| criteria_embedding_model                                | text                     | tên model sinh `criteria_embedding` (ADR-0005), đặt lại `NULL` khi xác nhận lại criteria                                                                                                                                                                     |
 | weight_technical, weight_soft_skills, weight_experience | numeric(3,2) NN          | `CHECK (sum = 1.00)`, mỗi trọng số `>= 0`                                                                                                                                                                                                                    |
 | public_apply_enabled                                    | boolean NN default false |                                                                                                                                                                                                                                                              |
 | public_slug                                             | text UQ                  | Public Apply Link                                                                                                                                                                                                                                            |
@@ -499,7 +500,7 @@ Vì RLS bị force, policy ràng buộc cả `ats_owner`: một hàm `SECURITY D
 - `applications (tenant_id, job_id, stage)` cho Kanban board.
 - `score_results UNIQUE (scoring_run_id, application_id)`.
 - `scoring_runs (tenant_id, job_id, created_at)` cho run mới nhất của Job.
-- `cv_documents UNIQUE (tenant_id, sha256)` và HNSW trên `embedding vector_cosine_ops`.
+- `cv_documents UNIQUE (tenant_id, sha256)`, `(tenant_id, candidate_id, created_at DESC, id DESC)` (tìm CV `PARSED` mới nhất mỗi Candidate cho Rediscovery) và HNSW trên `embedding vector_cosine_ops`.
 - `candidates UNIQUE (tenant_id, email) WHERE email IS NOT NULL`.
 - `ai_usage_entries (tenant_id, created_at)`.
 - `jobs UNIQUE (public_slug)`.

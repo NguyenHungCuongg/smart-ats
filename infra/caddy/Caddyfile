@@ -15,7 +15,7 @@ localhost {
 	# An Upload Batch: MAX_BATCH_FILES (50) x MAX_DOCUMENT_BYTES, in apps/api/app/uploads.py.
 	@upload {
 		method POST
-		path /api/jobs/*/uploads
+		path /api/jobs/*/uploads /api/talent-pool/uploads
 	}
 	request_body @upload {
 		max_size 501MiB
