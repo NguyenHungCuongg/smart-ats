@@ -131,7 +131,7 @@ def embed_blind_profile(
 
 
 _SELECT_JOB_FOR_EMBEDDING = text(
-    "SELECT id, title, level, criteria, criteria_confirmed_at,"
+    "SELECT id, title, level, status, criteria, criteria_confirmed_at,"
     "  criteria_embedding::text AS criteria_embedding_text, criteria_embedding_model"
     " FROM jobs WHERE id = :job_id"
 )
@@ -141,10 +141,21 @@ _UPDATE_JOB_EMBEDDING = text(
     "  criteria_embedding_model = :model WHERE id = :job_id"
 )
 
+_TALENT_POOL_ELIGIBLE = (
+    "c.anonymized_at IS NULL"
+    "  AND c.last_activity_at >= now() - make_interval("
+    "    months => (SELECT retention_months FROM tenants)"
+    "  )"
+    "  AND c.consent_source IN ('PUBLIC_APPLY_CONSENT', 'RECRUITER_ATTESTED')"
+    "  AND c.consent_at IS NOT NULL"
+)
+
 # SAD §5.5, ADR-0005, NFR-PERF-07: single HNSW-indexed SQL query under Forced RLS.
 # Ordering directly by `d.embedding <=> CAST(:job_embedding AS vector)` lets PostgreSQL use
 # `cv_documents_embedding_hnsw_idx`, and `hnsw.iterative_scan = strict_order` ensures pgvector
 # scans past filtered/older CVs until `LIMIT :limit` eligible Candidates are returned.
+# `NOT EXISTS` checks every newer PARSED CV of the Candidate (regardless of embedding) so a
+# stale older CV is never ranked ahead of a newer unembedded CV.
 _REDISCOVERY_QUERY = text(
     "SELECT"
     "  c.id AS candidate_id,"
@@ -163,16 +174,9 @@ _REDISCOVERY_QUERY = text(
     "    SELECT 1 FROM cv_documents d2"
     "    WHERE d2.candidate_id = d.candidate_id"
     "      AND d2.parse_status = 'PARSED'"
-    "      AND d2.embedding IS NOT NULL"
-    "      AND d2.embedding_model = :embedding_model"
     "      AND (d2.created_at, d2.id) > (d.created_at, d.id)"
     "  )"
-    "  AND c.anonymized_at IS NULL"
-    "  AND c.last_activity_at >= now() - make_interval("
-    "    months => (SELECT retention_months FROM tenants)"
-    "  )"
-    "  AND c.consent_source IN ('PUBLIC_APPLY_CONSENT', 'RECRUITER_ATTESTED')"
-    "  AND c.consent_at IS NOT NULL"
+    f"  AND {_TALENT_POOL_ELIGIBLE}"
     "  AND NOT EXISTS ("
     "    SELECT 1 FROM applications a"
     "    WHERE a.job_id = :job_id AND a.candidate_id = c.id"
@@ -190,6 +194,20 @@ def _require_embedding_model() -> str:
             "The embedding model is not configured or has no price in the ledger",
         )
     return model
+
+
+def _validate_job_and_model(job: Any) -> tuple[str, str | None]:
+    """Validate Job eligibility and return `(embedding_model, cached_vector_or_none)`."""
+    if job is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Job not found")
+    if job.criteria_confirmed_at is None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Confirm the Job's criteria first")
+    embedding_model = _require_embedding_model()
+    if job.criteria_embedding_text is not None and job.criteria_embedding_model == embedding_model:
+        return embedding_model, str(job.criteria_embedding_text)
+    if job.status == "ARCHIVED":
+        raise HTTPException(status.HTTP_409_CONFLICT, "An archived Job is read-only")
+    return embedding_model, None
 
 
 def _job_criteria_text(job: Any) -> str:
@@ -225,14 +243,9 @@ async def arediscover_candidates(
     """Async Talent Rediscovery domain service for REST API routes."""
     bounded_limit = max(1, min(limit, MAX_REDISCOVERY_CANDIDATES))
     job = (await db.execute(_SELECT_JOB_FOR_EMBEDDING, {"job_id": job_id})).one_or_none()
-    if job is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Job not found")
-    if job.criteria_confirmed_at is None:
-        raise HTTPException(status.HTTP_409_CONFLICT, "Confirm the Job's criteria first")
-
-    embedding_model = _require_embedding_model()
-    if job.criteria_embedding_text is not None and job.criteria_embedding_model == embedding_model:
-        vector_literal = str(job.criteria_embedding_text)
+    embedding_model, cached_vector = _validate_job_and_model(job)
+    if cached_vector is not None:
+        vector_literal = cached_vector
     else:
         embed_input = _job_criteria_text(job)
         await usage.check_budget(db, {"EMBEDDING": 1})
@@ -294,14 +307,9 @@ def rediscover_candidates(
     """Sync Talent Rediscovery service for Celery workers and Agent `rediscover_candidates`."""
     bounded_limit = max(1, min(limit, MAX_REDISCOVERY_CANDIDATES))
     job = session.execute(_SELECT_JOB_FOR_EMBEDDING, {"job_id": job_id}).one_or_none()
-    if job is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Job not found")
-    if job.criteria_confirmed_at is None:
-        raise HTTPException(status.HTTP_409_CONFLICT, "Confirm the Job's criteria first")
-
-    embedding_model = _require_embedding_model()
-    if job.criteria_embedding_text is not None and job.criteria_embedding_model == embedding_model:
-        vector_literal = str(job.criteria_embedding_text)
+    embedding_model, cached_vector = _validate_job_and_model(job)
+    if cached_vector is not None:
+        vector_literal = cached_vector
     else:
         embed_input = _job_criteria_text(job)
         usage.check_budget_sync(session, {"EMBEDDING": 1})
@@ -378,12 +386,7 @@ async def add_rediscovery_applications(
                 "  ) AS cv_document_id"
                 " FROM candidates c"
                 " WHERE c.id = ANY(CAST(:ids AS uuid[]))"
-                "  AND c.anonymized_at IS NULL"
-                "  AND c.last_activity_at >= now() - make_interval("
-                "    months => (SELECT retention_months FROM tenants)"
-                "  )"
-                "  AND c.consent_source IN ('PUBLIC_APPLY_CONSENT', 'RECRUITER_ATTESTED')"
-                "  AND c.consent_at IS NOT NULL"
+                f"  AND {_TALENT_POOL_ELIGIBLE}"
                 " FOR UPDATE OF c"
             ),
             {"ids": body.candidate_ids},

@@ -117,7 +117,7 @@ export function Rediscovery({
             <button
               type="button"
               onClick={searchPool}
-              disabled={loading || adding}
+              disabled={!editable || loading || adding}
               className="button-outline"
             >
               {loading ? t("searching") : candidates === null ? t("search") : t("refresh")}

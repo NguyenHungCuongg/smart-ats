@@ -70,11 +70,6 @@ def objects(monkeypatch: pytest.MonkeyPatch) -> dict[str, bytes]:
     return stored
 
 
-@pytest.fixture(autouse=True)
-def clear_redis_state() -> None:
-    pass
-
-
 @pytest.fixture
 async def client() -> AsyncIterator[AsyncClient]:
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -173,6 +168,18 @@ async def test_talent_pool_upload_embeds_cv_without_creating_application(
         data={"consent_confirmed": "true"},
     )
     assert bad_type.status_code == 415
+
+    # AI Budget exceeded -> 402 before storing or enqueueing.
+    set_tenant_limits(recruiter.tenant_id, budget_usd=Decimal("0.00"))
+    budget_refused = await client.post(
+        "/api/talent-pool/uploads",
+        headers=recruiter.headers,
+        files=[("files", ("an.docx", CV))],
+        data={"consent_confirmed": "true"},
+    )
+    assert budget_refused.status_code == 402
+    assert enqueued == []
+    set_tenant_limits(recruiter.tenant_id, budget_usd=Decimal("10.00"))
 
     # Valid Talent Pool upload succeeds (202) with job_id = NULL.
     resp = await client.post(
@@ -336,6 +343,19 @@ async def test_job_embedding_is_cached_and_reset_when_criteria_reconfirmed(
     assert third.status_code == 200
     assert len(embedder.calls) == 2
 
+    # Archived Job without cached embedding is read-only (409) and never calls Embedder.
+    archived_job = make_job(recruiter, objects, confirmed=True)
+    query(
+        recruiter,
+        "UPDATE jobs SET status = 'ARCHIVED' WHERE id = :id RETURNING id",
+        id=archived_job,
+    )
+    archived_resp = await client.get(
+        f"/api/jobs/{archived_job}/rediscovery", headers=recruiter.headers
+    )
+    assert archived_resp.status_code == 409
+    assert len(embedder.calls) == 2
+
 
 async def test_rediscovery_filters_ranks_top_50_and_supports_sync_domain_service(
     client: AsyncClient,
@@ -428,12 +448,28 @@ async def test_rediscovery_filters_ranks_top_50_and_supports_sync_domain_service
         last_activity_sql="now() - interval '15 months'",
     )
 
-    # 6. Excluded: different embedding_model.
+    # 6. Excluded: different embedding_model, and Candidate whose newest PARSED CV lacks embedding.
     c_other_model, _ = _insert_candidate_cv(
         recruiter,
         full_name="Model Khác",
         vector=_unit_vector(0.04),
         embedding_model="some-other-model",
+    )
+    c_stale_embed, _ = _insert_candidate_cv(
+        recruiter,
+        full_name="CV Mới Chưa Nhúng",
+        vector=_unit_vector(0.005),
+        file_name="older-embedded.pdf",
+        created_at_sql="now() - interval '2 days'",
+    )
+    _insert_candidate_cv(
+        recruiter,
+        full_name="CV Mới Chưa Nhúng",
+        candidate_id=c_stale_embed,
+        vector=None,
+        parse_status="PARSED",
+        file_name="newer-no-embedding.pdf",
+        created_at_sql="now()",
     )
 
     # 7. Add 52 more eligible candidates with larger angles so total eligible > 50 (capped at 50).
@@ -456,7 +492,7 @@ async def test_rediscovery_filters_ranks_top_50_and_supports_sync_domain_service
     returned_ids = [c["candidate_id"] for c in candidates]
     # No duplicates, exact exclusion of ineligible candidates.
     assert len(set(returned_ids)) == 50
-    for excluded in (c_rejected_same, c_anon, c_expired, c_other_model):
+    for excluded in (c_rejected_same, c_anon, c_expired, c_other_model, c_stale_embed):
         assert str(excluded) not in returned_ids
 
     # Top 2 must be c_multi (using latest.pdf, similarity 1.0) then c_rejected_other.
@@ -673,6 +709,54 @@ async def test_rediscovery_enforces_cross_tenant_rls_isolation(
             json={"candidate_ids": [str(cand_a)]},
         )
     ).status_code == 404
+
+
+@pytest.mark.cross_tenant
+async def test_talent_pool_uploads_retry_and_cross_tenant_isolation(
+    client: AsyncClient,
+    recruiter: User,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    enqueued: list[tuple[str, ...]] = []
+    monkeypatch.setattr(uploads.parse_cv, "delay", lambda *args: enqueued.append(args))
+    other = make_user()
+
+    created = await client.post(
+        "/api/talent-pool/uploads",
+        headers=recruiter.headers,
+        files=[("files", ("pool.docx", CV))],
+        data={"consent_confirmed": "true"},
+    )
+    assert created.status_code == 202
+    [item_id] = created.json()["item_ids"]
+    enqueued.clear()
+
+    # Cross-tenant: Tenant B sees zero Talent Pool batches and gets 404 on retry.
+    assert (await client.get("/api/talent-pool/uploads", headers=other.headers)).json() == []
+    assert (
+        await client.post(f"/api/talent-pool/uploads/items/{item_id}/retry", headers=other.headers)
+    ).status_code == 404
+
+    # Non-retryable item (PENDING) -> 409.
+    assert (
+        await client.post(
+            f"/api/talent-pool/uploads/items/{item_id}/retry", headers=recruiter.headers
+        )
+    ).status_code == 409
+
+    # Mark failed with LLM_UNAVAILABLE -> retry re-enqueues (202).
+    query(
+        recruiter,
+        "UPDATE upload_batch_items SET status = 'FAILED', error_code = 'LLM_UNAVAILABLE'"
+        " WHERE id = :id RETURNING id",
+        id=item_id,
+    )
+    retried = await client.post(
+        f"/api/talent-pool/uploads/items/{item_id}/retry", headers=recruiter.headers
+    )
+    assert retried.status_code == 202
+    assert retried.json()["status"] == "PENDING"
+    assert enqueued == [(str(recruiter.tenant_id), item_id)]
 
 
 def test_hnsw_rediscovery_benchmark_meets_nfr_perf_07_on_10000_cvs(

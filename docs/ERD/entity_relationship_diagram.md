@@ -500,7 +500,7 @@ Vì RLS bị force, policy ràng buộc cả `ats_owner`: một hàm `SECURITY D
 - `applications (tenant_id, job_id, stage)` cho Kanban board.
 - `score_results UNIQUE (scoring_run_id, application_id)`.
 - `scoring_runs (tenant_id, job_id, created_at)` cho run mới nhất của Job.
-- `cv_documents UNIQUE (tenant_id, sha256)` và HNSW trên `embedding vector_cosine_ops`.
+- `cv_documents UNIQUE (tenant_id, sha256)`, `(tenant_id, candidate_id, created_at DESC, id DESC)` (tìm CV `PARSED` mới nhất mỗi Candidate cho Rediscovery) và HNSW trên `embedding vector_cosine_ops`.
 - `candidates UNIQUE (tenant_id, email) WHERE email IS NOT NULL`.
 - `ai_usage_entries (tenant_id, created_at)`.
 - `jobs UNIQUE (public_slug)`.

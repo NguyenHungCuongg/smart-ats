@@ -341,6 +341,7 @@ MATRIX: list[tuple[str, dict[str, str], list[Probe] | str]] = [
                 data={"consent_confirmed": "true"},
             ),
             call("GET", "/api/talent-pool/uploads"),
+            call("POST", f"/api/talent-pool/uploads/items/{uuid.uuid4()}/retry"),
         ],
     ),
     (

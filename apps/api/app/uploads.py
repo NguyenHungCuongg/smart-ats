@@ -132,7 +132,10 @@ async def _create_batch(
             f"Each CV must be a PDF or DOCX of at most {MAX_DOCUMENT_BYTES // 2**20} MB",
             rejected,
         )
-    await usage.check_budget(auth.db, {"CV_PARSE": len(files)})
+    planned: dict[usage.FeatureName, int] = {"CV_PARSE": len(files)}
+    if job_id is None and rediscovery.configured_embedding_model() is not None:
+        planned["EMBEDDING"] = len(files)
+    await usage.check_budget(auth.db, planned)
 
     batch_id: uuid.UUID = (
         await auth.db.execute(
@@ -241,7 +244,10 @@ async def _retry_upload_item(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Upload item not found")
     if item.status != "FAILED" or item.error_code not in ai.RETRYABLE_ERRORS:
         raise HTTPException(status.HTTP_409_CONFLICT, "The upload item cannot be retried")
-    await usage.check_budget(auth.db, {"CV_PARSE": 1})
+    retry_planned: dict[usage.FeatureName, int] = {"CV_PARSE": 1}
+    if job_id is None and rediscovery.configured_embedding_model() is not None:
+        retry_planned["EMBEDDING"] = 1
+    await usage.check_budget(auth.db, retry_planned)
     updated = (
         await auth.db.execute(
             text(

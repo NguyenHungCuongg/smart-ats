@@ -87,13 +87,14 @@ test("prompts to confirm criteria when Job criteria are not confirmed yet", () =
   expect(html).not.toContain("Add to Job (Screening)");
 });
 
-test("disables selection and Add to Job controls when Job is archived (read-only)", () => {
+test("disables selection, search, and Add to Job controls when Job is archived (read-only)", () => {
   const html = render("en", {
     job: { ...confirmedJob, status: "ARCHIVED" },
     editable: false,
   });
   expect(html).toContain("Archived Jobs are read-only");
   expect(html).toContain('type="checkbox" disabled=""');
+  expect(html).toContain('disabled="" class="button-outline">Refresh');
   expect(html).toContain('disabled="" class="button-outline">Add to Job (Screening)');
 });
 

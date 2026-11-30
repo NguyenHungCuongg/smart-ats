@@ -19,10 +19,10 @@ def upgrade() -> None:
         "CREATE INDEX cv_documents_embedding_hnsw_idx"
         " ON cv_documents USING hnsw (embedding vector_cosine_ops)"
     )
-    # Supports latest PARSED CV lookup per Candidate during Talent Rediscovery.
+    # Latest PARSED CV lookup per Candidate for Rediscovery (ERD §9: tenant_id first).
     op.execute(
         "CREATE INDEX cv_documents_candidate_latest_idx"
-        " ON cv_documents (candidate_id, created_at DESC, id DESC)"
+        " ON cv_documents (tenant_id, candidate_id, created_at DESC, id DESC)"
     )
 
 

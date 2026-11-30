@@ -5,12 +5,12 @@ from __future__ import annotations
 import logging
 import os
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cache
-from typing import Literal, NoReturn
+from typing import Any, Literal, NoReturn
 from uuid import UUID
 
 from celery import current_task
@@ -86,6 +86,81 @@ def priced(model: str) -> bool:
     return True
 
 
+_INSERT_USAGE = text(
+    "INSERT INTO ai_usage_entries (tenant_id, user_id, feature, model, input_tokens,"
+    "  output_tokens, cached_tokens, cost_usd, ref_type, ref_id)"
+    " VALUES (:tenant_id, :user_id, :feature, :model, :input_tokens,"
+    "  :output_tokens, :cached_tokens, :cost_usd, :ref_type, :ref_id)"
+)
+
+_AVG_COST_SQL = text(
+    "SELECT feature, avg(cost_usd) AS avg_cost"
+    " FROM ai_usage_entries"
+    " WHERE created_at >= now() - interval '30 days'"
+    "  AND feature = ANY(:features)"
+    " GROUP BY feature"
+)
+
+_BUDGET_AND_SPENT_SQL = text(
+    "SELECT"
+    "  (SELECT ai_budget_monthly_usd FROM tenants) AS budget_usd,"
+    "  ("
+    "    SELECT coalesce(sum(cost_usd), 0)"
+    "    FROM ai_usage_entries"
+    "    WHERE created_at >= :month_start"
+    "      AND created_at < :month_end"
+    "  ) AS spent_usd"
+)
+
+
+def _usage_params(
+    tenant_id: UUID,
+    user_id: UUID | None,
+    feature: FeatureName,
+    usage: Usage,
+    ref_type: str,
+    ref_id: UUID,
+) -> dict[str, object]:
+    return {
+        "tenant_id": tenant_id,
+        "user_id": user_id,
+        "feature": feature,
+        "model": usage.model,
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        "cached_tokens": usage.cached_tokens,
+        "cost_usd": cost(usage),
+        "ref_type": ref_type,
+        "ref_id": ref_id,
+    }
+
+
+def _active_calls(planned_calls: Mapping[FeatureName, int]) -> dict[FeatureName, int]:
+    active = {feature: calls for feature, calls in planned_calls.items() if calls > 0}
+    for feature in active:
+        _ = DEFAULT_COST_PER_CALL_USD[feature]
+    return active
+
+
+def _sum_estimated(active: Mapping[FeatureName, int], rows: Sequence[Any]) -> Decimal:
+    averages = {row.feature: Decimal(row.avg_cost) for row in rows if row.avg_cost is not None}
+    return sum(
+        (
+            averages.get(feature, DEFAULT_COST_PER_CALL_USD[feature]) * calls
+            for feature, calls in active.items()
+        ),
+        Decimal(0),
+    )
+
+
+def _enforce_budget(budget_usd: object, spent_usd: object, estimated: Decimal) -> None:
+    if Decimal(str(spent_usd)) + estimated > Decimal(str(budget_usd)):
+        raise HTTPException(
+            status.HTTP_402_PAYMENT_REQUIRED,
+            {"code": "AI_BUDGET_EXCEEDED", "message": "Monthly AI budget exceeded"},
+        )
+
+
 def record(
     session: Session,
     user_id: UUID | None,
@@ -95,24 +170,8 @@ def record(
     ref_id: UUID,
 ) -> None:
     session.execute(
-        text(
-            "INSERT INTO ai_usage_entries (tenant_id, user_id, feature, model, input_tokens,"
-            "  output_tokens, cached_tokens, cost_usd, ref_type, ref_id)"
-            " VALUES (:tenant_id, :user_id, :feature, :model, :input_tokens,"
-            "  :output_tokens, :cached_tokens, :cost_usd, :ref_type, :ref_id)"
-        ),
-        {
-            "tenant_id": session.info["tenant_id"],
-            "user_id": user_id,
-            "feature": feature,
-            "model": usage.model,
-            "input_tokens": usage.input_tokens,
-            "output_tokens": usage.output_tokens,
-            "cached_tokens": usage.cached_tokens,
-            "cost_usd": cost(usage),
-            "ref_type": ref_type,
-            "ref_id": ref_id,
-        },
+        _INSERT_USAGE,
+        _usage_params(session.info["tenant_id"], user_id, feature, usage, ref_type, ref_id),
     )
 
 
@@ -126,56 +185,19 @@ async def arecord(
 ) -> None:
     """Async counterpart to `record` for API routes that invoke a model directly."""
     await db.execute(
-        text(
-            "INSERT INTO ai_usage_entries (tenant_id, user_id, feature, model, input_tokens,"
-            "  output_tokens, cached_tokens, cost_usd, ref_type, ref_id)"
-            " VALUES (:tenant_id, :user_id, :feature, :model, :input_tokens,"
-            "  :output_tokens, :cached_tokens, :cost_usd, :ref_type, :ref_id)"
-        ),
-        {
-            "tenant_id": db.info["tenant_id"],
-            "user_id": user_id,
-            "feature": feature,
-            "model": usage.model,
-            "input_tokens": usage.input_tokens,
-            "output_tokens": usage.output_tokens,
-            "cached_tokens": usage.cached_tokens,
-            "cost_usd": cost(usage),
-            "ref_type": ref_type,
-            "ref_id": ref_id,
-        },
+        _INSERT_USAGE,
+        _usage_params(db.info["tenant_id"], user_id, feature, usage, ref_type, ref_id),
     )
 
 
 async def estimate_cost(db: AsyncSession, planned_calls: Mapping[FeatureName, int]) -> Decimal:
     """Estimate USD cost of planned_calls from the tenant's 30-day per-feature ledger average,
     falling back to DEFAULT_COST_PER_CALL_USD when a feature has no recent history."""
-    active = {feature: calls for feature, calls in planned_calls.items() if calls > 0}
+    active = _active_calls(planned_calls)
     if not active:
         return Decimal(0)
-    for feature in active:
-        _ = DEFAULT_COST_PER_CALL_USD[feature]
-
-    rows = (
-        await db.execute(
-            text(
-                "SELECT feature, avg(cost_usd) AS avg_cost"
-                " FROM ai_usage_entries"
-                " WHERE created_at >= now() - interval '30 days'"
-                "  AND feature = ANY(:features)"
-                " GROUP BY feature"
-            ),
-            {"features": list(active)},
-        )
-    ).all()
-    averages = {row.feature: Decimal(row.avg_cost) for row in rows if row.avg_cost is not None}
-    return sum(
-        (
-            averages.get(feature, DEFAULT_COST_PER_CALL_USD[feature]) * calls
-            for feature, calls in active.items()
-        ),
-        Decimal(0),
-    )
+    rows = (await db.execute(_AVG_COST_SQL, {"features": list(active)})).all()
+    return _sum_estimated(active, rows)
 
 
 async def check_budget(db: AsyncSession, planned_calls: Mapping[FeatureName, int]) -> None:
@@ -184,83 +206,34 @@ async def check_budget(db: AsyncSession, planned_calls: Mapping[FeatureName, int
     _, month_start, month_end = _month_bounds_utc(None)
     row = (
         await db.execute(
-            text(
-                "SELECT"
-                "  (SELECT ai_budget_monthly_usd FROM tenants) AS budget_usd,"
-                "  ("
-                "    SELECT coalesce(sum(cost_usd), 0)"
-                "    FROM ai_usage_entries"
-                "    WHERE created_at >= :month_start"
-                "      AND created_at < :month_end"
-                "  ) AS spent_usd"
-            ),
+            _BUDGET_AND_SPENT_SQL,
             {"month_start": month_start, "month_end": month_end},
         )
     ).one()
-    budget = Decimal(row.budget_usd)
-    spent = Decimal(row.spent_usd)
     estimated = await estimate_cost(db, planned_calls)
     # ponytail: tasks already enqueued in another request are not in ai_usage_entries yet, so two
     # near-simultaneous requests can pass this check and exceed monthly budget by one batch.
-    if spent + estimated > budget:
-        raise HTTPException(
-            status.HTTP_402_PAYMENT_REQUIRED,
-            {"code": "AI_BUDGET_EXCEEDED", "message": "Monthly AI budget exceeded"},
-        )
+    _enforce_budget(row.budget_usd, row.spent_usd, estimated)
 
 
 def estimate_cost_sync(session: Session, planned_calls: Mapping[FeatureName, int]) -> Decimal:
     """Sync counterpart to `estimate_cost` for Celery workers and Agent domain services."""
-    active = {feature: calls for feature, calls in planned_calls.items() if calls > 0}
+    active = _active_calls(planned_calls)
     if not active:
         return Decimal(0)
-    for feature in active:
-        _ = DEFAULT_COST_PER_CALL_USD[feature]
-
-    rows = session.execute(
-        text(
-            "SELECT feature, avg(cost_usd) AS avg_cost"
-            " FROM ai_usage_entries"
-            " WHERE created_at >= now() - interval '30 days'"
-            "  AND feature = ANY(:features)"
-            " GROUP BY feature"
-        ),
-        {"features": list(active)},
-    ).all()
-    averages = {row.feature: Decimal(row.avg_cost) for row in rows if row.avg_cost is not None}
-    return sum(
-        (
-            averages.get(feature, DEFAULT_COST_PER_CALL_USD[feature]) * calls
-            for feature, calls in active.items()
-        ),
-        Decimal(0),
-    )
+    rows = session.execute(_AVG_COST_SQL, {"features": list(active)}).all()
+    return _sum_estimated(active, rows)
 
 
 def check_budget_sync(session: Session, planned_calls: Mapping[FeatureName, int]) -> None:
     """Sync counterpart to `check_budget`; raises 402 AI_BUDGET_EXCEEDED if over budget."""
     _, month_start, month_end = _month_bounds_utc(None)
     row = session.execute(
-        text(
-            "SELECT"
-            "  (SELECT ai_budget_monthly_usd FROM tenants) AS budget_usd,"
-            "  ("
-            "    SELECT coalesce(sum(cost_usd), 0)"
-            "    FROM ai_usage_entries"
-            "    WHERE created_at >= :month_start"
-            "      AND created_at < :month_end"
-            "  ) AS spent_usd"
-        ),
+        _BUDGET_AND_SPENT_SQL,
         {"month_start": month_start, "month_end": month_end},
     ).one()
-    budget = Decimal(row.budget_usd)
-    spent = Decimal(row.spent_usd)
     estimated = estimate_cost_sync(session, planned_calls)
-    if spent + estimated > budget:
-        raise HTTPException(
-            status.HTTP_402_PAYMENT_REQUIRED,
-            {"code": "AI_BUDGET_EXCEEDED", "message": "Monthly AI budget exceeded"},
-        )
+    _enforce_budget(row.budget_usd, row.spent_usd, estimated)
 
 
 def llm_slot_key(tenant_id: UUID) -> str:
