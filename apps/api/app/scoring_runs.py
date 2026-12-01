@@ -11,7 +11,7 @@ import os
 import uuid
 from collections.abc import Callable
 from dataclasses import asdict
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Literal
 
 from celery.exceptions import TaskPredicate
@@ -34,6 +34,7 @@ from smart_ats_scoring.interview_questions import (
 )
 from smart_ats_scoring.llm import UnusableResponse, Usage, is_transient_error, llm_from_env
 from smart_ats_scoring.scoring import PROMPT_VERSION, RUBRIC_VERSION, score
+from smart_ats_scoring.scoring import ScoreResult as ScoringOutput
 from smart_ats_scoring.scoring import Weights as ScoringWeights
 
 log = logging.getLogger(__name__)
@@ -519,7 +520,7 @@ async def latest(job_id: uuid.UUID, auth: JobReader) -> ScoringRun:
     )
 
 
-class _Billed:
+class BilledEmbedder:
     """An Embedder that bills each call as it returns: the LLM call after it may fail, and the
     embedding is billed all the same (FR-C1.4)."""
 
@@ -531,6 +532,82 @@ class _Billed:
         result = self.embedder.embed(texts)
         self.bill(result.usage)
         return result
+
+
+def scored_update_params(row_id: uuid.UUID, result: ScoringOutput) -> dict[str, Any]:
+    """Column values shared when persisting a SCORED output to score or rediscovery rows."""
+    coverage = result.coverage
+    return {
+        "id": row_id,
+        "technical": result.technical,
+        "soft_skills": result.soft_skills,
+        "experience": result.experience,
+        "total": result.total,
+        "coverage": coverage.ratio,
+        "detail": json.dumps(coverage.detail),
+        "timeline": json.dumps(asdict(result.timeline)),
+        "rubric": json.dumps(result.rubric),
+        "report": json.dumps(result.fit_gap_report),
+        "grounding": result.grounding_rate,
+    }
+
+
+def execute_scoring_call(
+    session: Session,
+    tenant_id: uuid.UUID,
+    row: Any,
+    *,
+    as_of: date,
+    ref_type: str,
+    llm_factory: Callable[..., Any],
+    embedder_factory: Callable[..., Any],
+) -> tuple[ScoringOutput | None, str | None]:
+    """Extract documents, run `smart_ats_scoring.scoring.score` under `ai.llm_call`, and bill."""
+    try:
+        # The source texts are not stored: extract_text is deterministic and calls no LLM,
+        # so reading the files again gives the texts the parses saw.
+        cv_text = extract_text(storage.get(row.cv_key))
+        jd_text = extract_text(storage.get(row.jd_key)) if row.jd_key else ""
+    except ExtractionError as e:
+        return None, e.code
+    except Exception:
+        log.exception("reading the documents of %s %s failed", ref_type, row.id)
+        return None, "READ_FAILED"
+
+    try:
+        llm = llm_factory(row.model, max_retries=0)
+        embedder = embedder_factory(row.embedding_model, max_retries=0)
+        with ai.llm_call(session, tenant_id):
+            result = score(
+                row.criteria_snapshot,
+                row.parsed_profile,
+                cv_text,
+                jd_text,
+                llm,
+                BilledEmbedder(
+                    embedder,
+                    lambda embedding_usage: usage.record(
+                        session, row.created_by, "EMBEDDING", embedding_usage, ref_type, row.id
+                    ),
+                ),
+                as_of,
+                ScoringWeights(**row.weights),
+            )
+    except TaskPredicate:
+        raise
+    except Exception as e:
+        if is_transient_error(e):
+            log.warning("transient error scoring %s %s: %s", ref_type, row.id, type(e).__name__)
+            return None, ai.retry_transient_error(e)
+        # The traceback may hold provider details: it goes to the log, the row gets a code.
+        log.exception("scoring %s %s failed", ref_type, row.id)
+        if isinstance(e, UnusableResponse):
+            # Billed all the same (FR-C1.4).
+            usage.record(session, row.created_by, "SCORING", e.usage, ref_type, row.id)
+        return None, "SCORING_FAILED"
+
+    usage.record(session, row.created_by, "SCORING", result.usage, ref_type, row.id)
+    return result, None
 
 
 @tenant_task(
@@ -558,62 +635,18 @@ def score_application(
     ).one_or_none()
     if row is None:
         return  # redelivered (acks_late) after it finished
-    error = None
-    try:
-        # The source texts are not stored: extract_text is deterministic and calls no LLM,
-        # so reading the files again gives the texts the parses saw.
-        cv_text = extract_text(storage.get(row.cv_key))
-        jd_text = extract_text(storage.get(row.jd_key)) if row.jd_key else ""
-    except ExtractionError as e:
-        error = e.code
-    except Exception:
-        log.exception("reading the documents of score result %s failed", row.id)
-        error = "READ_FAILED"
-    if error is None:
-        try:
-            llm = llm_from_env(row.model, max_retries=0)
-            embedder = embedder_from_env(row.embedding_model, max_retries=0)
-            with ai.llm_call(session, tenant_id):
-                result = score(
-                    row.criteria_snapshot,
-                    row.parsed_profile,
-                    cv_text,
-                    jd_text,
-                    llm,
-                    _Billed(
-                        embedder,
-                        lambda embedding_usage: usage.record(
-                            session,
-                            row.created_by,
-                            "EMBEDDING",
-                            embedding_usage,
-                            "score_result",
-                            row.id,
-                        ),
-                    ),
-                    # The same "nay" for every result of the run, whenever its task runs.
-                    row.run_created_at.date(),
-                    ScoringWeights(**row.weights),
-                )
-        except TaskPredicate:
-            raise
-        except Exception as e:
-            if is_transient_error(e):
-                log.warning("transient error scoring score result %s: %s", row.id, type(e).__name__)
-                error = ai.retry_transient_error(e)
-            else:
-                # The traceback may hold provider details: it goes to the log, the row gets a code.
-                log.exception("scoring score result %s failed", row.id)
-                error = "SCORING_FAILED"
-                if isinstance(e, UnusableResponse):
-                    # Billed all the same (FR-C1.4).
-                    usage.record(
-                        session, row.created_by, "SCORING", e.usage, "score_result", row.id
-                    )
+    result, error = execute_scoring_call(
+        session,
+        tenant_id,
+        row,
+        # The same "nay" for every result of the run, whenever its task runs.
+        as_of=row.run_created_at.date(),
+        ref_type="score_result",
+        llm_factory=llm_from_env,
+        embedder_factory=embedder_from_env,
+    )
 
-    if error is None:
-        usage.record(session, row.created_by, "SCORING", result.usage, "score_result", row.id)
-        coverage = result.coverage
+    if error is None and result is not None:
         session.execute(
             text(
                 "UPDATE score_results SET status = 'SCORED', technical_score = :technical,"
@@ -626,19 +659,7 @@ def score_application(
                 "  error_code = NULL"
                 " WHERE id = :id"
             ),
-            {
-                "id": row.id,
-                "technical": result.technical,
-                "soft_skills": result.soft_skills,
-                "experience": result.experience,
-                "total": result.total,
-                "coverage": coverage.ratio,
-                "detail": json.dumps(coverage.detail),
-                "timeline": json.dumps(asdict(result.timeline)),
-                "rubric": json.dumps(result.rubric),
-                "report": json.dumps(result.fit_gap_report),
-                "grounding": result.grounding_rate,
-            },
+            scored_update_params(row.id, result),
         )
         audit.record(
             session,
@@ -654,7 +675,15 @@ def score_application(
         )
         _finished(session, row.created_by, row.job_id, run_id, application_id, "SCORED")
     else:
-        fail_result(session, row.id, row.created_by, row.job_id, run_id, application_id, error)
+        fail_result(
+            session,
+            row.id,
+            row.created_by,
+            row.job_id,
+            run_id,
+            application_id,
+            error or "SCORING_FAILED",
+        )
 
 
 def fail_result(

@@ -235,7 +235,10 @@ async def submit_application(
         ).one_or_none()
         needs_parse = existing_cv is None or existing_cv.parse_status == "PENDING"
         if needs_parse:
-            await usage.check_budget(db, {"CV_PARSE": 1})
+            planned: dict[usage.FeatureName, int] = {"CV_PARSE": 1}
+            if rediscovery.configured_embedding_model() is not None:
+                planned["EMBEDDING"] = 1
+            await usage.check_budget(db, planned)
 
         # Create or update candidate with consent details (FR-C1.5)
         candidate_id: uuid.UUID = (
@@ -387,12 +390,10 @@ def parse_cv(tenant_id: uuid.UUID, session: Session, cv_document_id: str) -> Non
         with usage.llm_slot(session, tenant_id):
             parsed = parsing.parse_cv(cv_text, llm_from_env(model))
         blind = parsing.blind_profile(parsed.data)
-        embedding_literal: str | None = None
-        embedding_model: str | None = None
-        embedded_result = None
         embedded = rediscovery.embed_blind_profile(session, tenant_id, blind)
-        if embedded is not None:
-            embedding_literal, embedding_model, embedded_result = embedded
+        embedding_literal = embedded[0] if embedded is not None else None
+        embedding_model = embedded[1] if embedded is not None else None
+        embedded_result = embedded[2] if embedded is not None else None
         session.execute(
             text(
                 "UPDATE cv_documents SET parse_status = 'PARSED',"

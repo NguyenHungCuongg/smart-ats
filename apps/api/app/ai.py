@@ -2,20 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
 import uuid
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Awaitable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from functools import cache
 from typing import Any, cast
 
 import redis.asyncio
 from celery import current_task
 from celery.exceptions import TaskPredicate
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import usage
 from app.auth import MAX_REDIS_CONNECTIONS, Authenticated
@@ -121,20 +123,7 @@ def breaker_keys(provider: str | None = None) -> tuple[str, str, str]:
     return f"{prefix}:failures", f"{prefix}:open_until", f"{prefix}:probe"
 
 
-def _acquire_breaker(provider: str | None = None) -> tuple[str, float | None]:
-    _, open_key, probe_key = breaker_keys(provider)
-    now = time.time()
-    result = cast(
-        list[Any],
-        usage._sync_redis().eval(
-            _ACQUIRE_BREAKER_LUA,
-            2,
-            open_key,
-            probe_key,
-            str(now),
-            str(BREAKER_PROBE_LEASE_SECONDS),
-        ),
-    )
+def _parse_breaker_result(result: list[Any]) -> tuple[str, float | None]:
     raw_mode = result[0]
     mode = raw_mode.decode() if isinstance(raw_mode, bytes) else str(raw_mode)
     open_until: float | None = None
@@ -144,29 +133,89 @@ def _acquire_breaker(provider: str | None = None) -> tuple[str, float | None]:
     return mode, open_until
 
 
+def _failure_eval_args() -> tuple[str, str, str, str, str, str]:
+    now = time.time()
+    member = f"{now:.6f}:{uuid.uuid4().hex}"
+    return (
+        str(now),
+        str(BREAKER_FAILURE_WINDOW_SECONDS),
+        str(BREAKER_FAILURE_THRESHOLD),
+        str(BREAKER_OPEN_SECONDS),
+        str(_OPEN_KEY_SAFETY_TTL_SECONDS),
+        member,
+    )
+
+
+def _acquire_breaker(provider: str | None = None) -> tuple[str, float | None]:
+    _, open_key, probe_key = breaker_keys(provider)
+    result = cast(
+        list[Any],
+        usage._sync_redis().eval(
+            _ACQUIRE_BREAKER_LUA,
+            2,
+            open_key,
+            probe_key,
+            str(time.time()),
+            str(BREAKER_PROBE_LEASE_SECONDS),
+        ),
+    )
+    return _parse_breaker_result(result)
+
+
+async def _acquire_breaker_async(provider: str | None = None) -> tuple[str, float | None]:
+    _, open_key, probe_key = breaker_keys(provider)
+    client = await _async_redis()
+    result = cast(
+        list[Any],
+        await cast(
+            Awaitable[Any],
+            client.eval(
+                _ACQUIRE_BREAKER_LUA,
+                2,
+                open_key,
+                probe_key,
+                str(time.time()),
+                str(BREAKER_PROBE_LEASE_SECONDS),
+            ),
+        ),
+    )
+    return _parse_breaker_result(result)
+
+
 def _record_success(provider: str | None = None) -> None:
     failures_key, open_key, probe_key = breaker_keys(provider)
     usage._sync_redis().eval(_RECORD_SUCCESS_LUA, 3, failures_key, open_key, probe_key)
 
 
+async def _record_success_async(provider: str | None = None) -> None:
+    failures_key, open_key, probe_key = breaker_keys(provider)
+    client = await _async_redis()
+    await cast(
+        Awaitable[Any], client.eval(_RECORD_SUCCESS_LUA, 3, failures_key, open_key, probe_key)
+    )
+
+
 def _record_failure(provider: str | None = None) -> bool:
     failures_key, open_key, probe_key = breaker_keys(provider)
-    now = time.time()
-    member = f"{now:.6f}:{uuid.uuid4().hex}"
     tripped = cast(
         int,
         usage._sync_redis().eval(
-            _RECORD_FAILURE_LUA,
-            3,
-            failures_key,
-            open_key,
-            probe_key,
-            str(now),
-            str(BREAKER_FAILURE_WINDOW_SECONDS),
-            str(BREAKER_FAILURE_THRESHOLD),
-            str(BREAKER_OPEN_SECONDS),
-            str(_OPEN_KEY_SAFETY_TTL_SECONDS),
-            member,
+            _RECORD_FAILURE_LUA, 3, failures_key, open_key, probe_key, *_failure_eval_args()
+        ),
+    )
+    return bool(int(tripped))
+
+
+async def _record_failure_async(provider: str | None = None) -> bool:
+    failures_key, open_key, probe_key = breaker_keys(provider)
+    client = await _async_redis()
+    tripped = cast(
+        int,
+        await cast(
+            Awaitable[Any],
+            client.eval(
+                _RECORD_FAILURE_LUA, 3, failures_key, open_key, probe_key, *_failure_eval_args()
+            ),
         ),
     )
     return bool(int(tripped))
@@ -177,10 +226,27 @@ def _release_probe(provider: str | None = None) -> None:
     usage._sync_redis().eval(_RELEASE_PROBE_LUA, 1, probe_key)
 
 
+async def _release_probe_async(provider: str | None = None) -> None:
+    _, _, probe_key = breaker_keys(provider)
+    client = await _async_redis()
+    await cast(Awaitable[Any], client.eval(_RELEASE_PROBE_LUA, 1, probe_key))
+
+
 def _record_non_transient(provider: str | None = None, *, release_probe: bool) -> None:
     failures_key, _, probe_key = breaker_keys(provider)
     usage._sync_redis().eval(
         _RECORD_NON_TRANSIENT_LUA, 2, failures_key, probe_key, "1" if release_probe else "0"
+    )
+
+
+async def _record_non_transient_async(provider: str | None = None, *, release_probe: bool) -> None:
+    failures_key, _, probe_key = breaker_keys(provider)
+    client = await _async_redis()
+    await cast(
+        Awaitable[Any],
+        client.eval(
+            _RECORD_NON_TRANSIENT_LUA, 2, failures_key, probe_key, "1" if release_probe else "0"
+        ),
     )
 
 
@@ -221,6 +287,43 @@ def llm_call(session: Any, tenant_id: uuid.UUID) -> Iterator[None]:
         raise
     else:
         _record_success(provider)
+
+
+@asynccontextmanager
+async def async_llm_call(db: AsyncSession, tenant_id: uuid.UUID) -> AsyncIterator[None]:
+    """Async counterpart to `llm_call` for API routes that invoke an AI model directly.
+
+    Raises 503 when the provider breaker is open or the tenant's concurrency slots are full,
+    and updates the breaker window on success or transient/non-transient errors.
+    """
+    provider = llm_provider()
+    mode, _ = await _acquire_breaker_async(provider)
+    if mode == "OPEN":
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "The AI service is temporarily unavailable"
+        )
+
+    client = await _async_redis()
+    try:
+        async with usage.async_llm_slot(db, tenant_id, client):
+            yield
+    except asyncio.CancelledError:
+        if mode == "PROBE":
+            await _release_probe_async(provider)
+        raise
+    except HTTPException:
+        if mode == "PROBE":
+            await _release_probe_async(provider)
+        raise
+    except Exception as exc:
+        if is_transient_error(exc):
+            if await _record_failure_async(provider):
+                log.error("LLM circuit breaker opened for provider %s", provider)
+        else:
+            await _record_non_transient_async(provider, release_probe=(mode == "PROBE"))
+        raise
+    else:
+        await _record_success_async(provider)
 
 
 def retry_transient_error(exc: BaseException) -> str:

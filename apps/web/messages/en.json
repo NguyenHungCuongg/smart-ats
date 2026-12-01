@@ -537,7 +537,8 @@
     "scoreUnavailable": "The AI model isn't priced or lacks a similarity threshold.",
     "scoreStartFailed": "Couldn't start Top K scoring. Please try again.",
     "retryConflict": "This score cannot be retried right now.",
-    "retryFailed": "Couldn't retry scoring for this candidate."
+    "retryFailed": "Couldn't retry scoring for this candidate.",
+    "scoreDetailsToggle": "Score details & Fit-Gap Report"
   },
   "apply": {
     "budgetExceeded": "Applications for this position are temporarily paused. Please try again later.",
