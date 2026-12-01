@@ -17,6 +17,7 @@ celery_app = Celery(
         "app.apply",
         "app.emails",
         "app.jobs",
+        "app.rediscovery",
         "app.scoring_runs",
         "app.sweep",
         "app.uploads",

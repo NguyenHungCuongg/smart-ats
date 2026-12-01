@@ -13,6 +13,7 @@ import {
   DEFAULT_RESULT_FILTER,
   type InterviewQuestionSet,
   type ResultFilter,
+  type ScoreDetails,
   type ScoreResult,
   type ScoringRun,
   TOP_N_DEFAULT,
@@ -41,7 +42,7 @@ const START_ERRORS: Record<number, "budgetExceeded" | "notEligible" | "unpricedM
 };
 
 // The result errors the catalog words (scoring.resultError); any other reads as a failure.
-const RESULT_ERRORS = [
+export const RESULT_ERRORS = [
   "NO_TEXT",
   "ENCRYPTED_PDF",
   "DOCX_TOO_LARGE",
@@ -544,13 +545,10 @@ export function Result({
 }) {
   const t = useTranslations("scoring");
   const pipelineT = useTranslations("pipeline");
-  const locale = useLocale();
   const name = result.full_name ?? t("candidate");
   const resultError = RESULT_ERRORS.find((code) => code === result.error_code);
   const rubric = result.rubric_grades;
   const report = result.fit_gap_report;
-  const detail = result.must_have_detail;
-  const timeline = result.experience_detail;
   return (
     <article
       className={`flex flex-col gap-4 rounded-xl border bg-surface-canvas-light p-6 ${
@@ -605,92 +603,7 @@ export function Result({
       )}
       {result.status === "SCORED" && rubric && report && (
         <>
-          <div className="grid gap-4 sm:grid-cols-4">
-            <Score label="Total" value={result.total_score} />
-            <Score label="Technical Fit" value={result.technical_score} />
-            <Score label="Soft-Skill Claims" value={result.soft_skills_score}>
-              <Badge>{t("verifyInInterview")}</Badge>
-            </Score>
-            <Score label="Experience Fit" value={result.experience_score} />
-          </div>
-
-          {detail && (
-            <div className="flex flex-col gap-1 text-sm">
-              <p className="font-medium">
-                {t("coverage", {
-                  percent: Math.round((result.must_have_coverage ?? 0) * 100),
-                  matched: detail.matched.length,
-                  all: detail.matched.length + detail.missing.length,
-                })}
-              </p>
-              {detail.matches ? (
-                <ul className="flex flex-col gap-1">
-                  {detail.matches.map((match) => (
-                    <li key={match.must_have}>
-                      {t("match", {
-                        mustHave: match.must_have,
-                        cvSkill: match.cv_skill,
-                        method: t(`matchMethod.${match.method}`, {
-                          similarity:
-                            match.similarity?.toLocaleString(locale, {
-                              maximumFractionDigits: 2,
-                            }) ?? "",
-                        }),
-                      })}
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p>{t("matched", { skills: detail.matched.join(", ") || "—" })}</p>
-              )}
-              <p>{t("missing", { skills: detail.missing.join(", ") || "—" })}</p>
-            </div>
-          )}
-
-          {timeline && (
-            <div className="flex flex-col gap-1 text-sm">
-              <p className="font-medium">
-                {t("timeline", {
-                  years: (timeline.total_months / 12).toLocaleString(locale, {
-                    maximumFractionDigits: 1,
-                  }),
-                })}
-              </p>
-              <ul className="flex flex-col gap-1">
-                {timeline.entries.map((entry, i) => (
-                  <li key={i}>
-                    {t("timelineEntry", { ...written(entry), months: entry.months ?? 0 })}
-                  </li>
-                ))}
-                {timeline.unreadable.map((entry, i) => (
-                  <li key={`unreadable-${i}`}>{t("timelineUnreadable", written(entry))}</li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          <Part title={t("reasons")}>
-            {(
-              [
-                ["technical", "Technical"],
-                ["soft_skills", "Soft-Skill Claims"],
-                ["experience", "Experience"],
-              ] as const
-            ).map(([axis, label]) => (
-              <Item key={axis} claim={rubric[axis]}>
-                {label} {rubric[axis].grade}/5: {rubric[axis].reason}
-              </Item>
-            ))}
-          </Part>
-          {REPORT_PARTS.map(([part, title]) => (
-            <Part key={part} title={title}>
-              {report[part].map((claim, i) => (
-                <Item key={i} claim={claim}>
-                  {claim.text}
-                </Item>
-              ))}
-            </Part>
-          ))}
+          <ScoreBreakdown score={result} />
           <InterviewQuestionsSection
             name={name}
             questionSet={result.interview_questions}
@@ -702,6 +615,115 @@ export function Result({
         </>
       )}
     </article>
+  );
+}
+
+/** Shared 3-axis scores, Must-have Coverage, Experience Timeline, Rubric Reasons, and Fit-Gap
+ * Report with quoted Evidence (FR-A1.3, FR-A1.6). */
+export function ScoreBreakdown({ score }: { score: ScoreDetails }) {
+  const t = useTranslations("scoring");
+  const locale = useLocale();
+  const {
+    total_score: totalScore,
+    technical_score: technicalScore,
+    soft_skills_score: softSkillsScore,
+    experience_score: experienceScore,
+    must_have_coverage: mustHaveCoverage,
+    must_have_detail: mustHaveDetail,
+    experience_detail: experienceDetail,
+    rubric_grades: rubricGrades,
+    fit_gap_report: fitGapReport,
+  } = score;
+  if (!rubricGrades || !fitGapReport) return null;
+  return (
+    <>
+      <div className="grid gap-4 sm:grid-cols-4">
+        <Score label="Total" value={totalScore} />
+        <Score label="Technical Fit" value={technicalScore} />
+        <Score label="Soft-Skill Claims" value={softSkillsScore}>
+          <Badge>{t("verifyInInterview")}</Badge>
+        </Score>
+        <Score label="Experience Fit" value={experienceScore} />
+      </div>
+
+      {mustHaveDetail && (
+        <div className="flex flex-col gap-1 text-sm">
+          <p className="font-medium">
+            {t("coverage", {
+              percent: Math.round((mustHaveCoverage ?? 0) * 100),
+              matched: mustHaveDetail.matched.length,
+              all: mustHaveDetail.matched.length + mustHaveDetail.missing.length,
+            })}
+          </p>
+          {mustHaveDetail.matches ? (
+            <ul className="flex flex-col gap-1">
+              {mustHaveDetail.matches.map((match) => (
+                <li key={match.must_have}>
+                  {t("match", {
+                    mustHave: match.must_have,
+                    cvSkill: match.cv_skill,
+                    method: t(`matchMethod.${match.method}`, {
+                      similarity:
+                        match.similarity?.toLocaleString(locale, {
+                          maximumFractionDigits: 2,
+                        }) ?? "",
+                    }),
+                  })}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p>{t("matched", { skills: mustHaveDetail.matched.join(", ") || "—" })}</p>
+          )}
+          <p>{t("missing", { skills: mustHaveDetail.missing.join(", ") || "—" })}</p>
+        </div>
+      )}
+
+      {experienceDetail && (
+        <div className="flex flex-col gap-1 text-sm">
+          <p className="font-medium">
+            {t("timeline", {
+              years: (experienceDetail.total_months / 12).toLocaleString(locale, {
+                maximumFractionDigits: 1,
+              }),
+            })}
+          </p>
+          <ul className="flex flex-col gap-1">
+            {experienceDetail.entries.map((entry, i) => (
+              <li key={i}>
+                {t("timelineEntry", { ...written(entry), months: entry.months ?? 0 })}
+              </li>
+            ))}
+            {experienceDetail.unreadable.map((entry, i) => (
+              <li key={`unreadable-${i}`}>{t("timelineUnreadable", written(entry))}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      <Part title={t("reasons")}>
+        {(
+          [
+            ["technical", "Technical"],
+            ["soft_skills", "Soft-Skill Claims"],
+            ["experience", "Experience"],
+          ] as const
+        ).map(([axis, label]) => (
+          <Item key={axis} claim={rubricGrades[axis]}>
+            {label} {rubricGrades[axis].grade}/5: {rubricGrades[axis].reason}
+          </Item>
+        ))}
+      </Part>
+      {REPORT_PARTS.map(([part, title]) => (
+        <Part key={part} title={title}>
+          {fitGapReport[part].map((claim, i) => (
+            <Item key={i} claim={claim}>
+              {claim.text}
+            </Item>
+          ))}
+        </Part>
+      ))}
+    </>
   );
 }
 

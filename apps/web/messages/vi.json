@@ -523,7 +523,21 @@
     "loadFailed": "Không tìm được ứng viên trong Talent Pool. Vui lòng thử lại.",
     "notEligible": "Một hoặc nhiều ứng viên đã chọn không còn đủ điều kiện trong Talent Pool.",
     "conflict": "Một hoặc nhiều ứng viên đã có Application ở Job này, hoặc Job đã lưu trữ.",
-    "addFailed": "Không thể đưa ứng viên vào Job. Vui lòng thử lại."
+    "addFailed": "Không thể đưa ứng viên vào Job. Vui lòng thử lại.",
+    "topKLabel": "Top K chấm điểm",
+    "scoreTopK": "Chấm điểm Top {count}",
+    "scoringStart": "Đang gửi yêu cầu chấm điểm…",
+    "scoringQueued": "Đã đưa {count} ứng viên vào hàng đợi chấm điểm 3 trục.",
+    "scoringRunning": "Đang chấm điểm Top K ứng viên Rediscovery…",
+    "scoringOne": "Đang chấm điểm 3 trục…",
+    "staleScore": "CV đã thay đổi",
+    "retryScore": "Chấm lại",
+    "retryScoreCandidate": "Chấm lại {name}",
+    "scoreConflict": "Đang có lượt chấm Rediscovery chạy, Job chưa xác nhận criteria, đã lưu trữ hoặc chưa có ứng viên phù hợp.",
+    "scoreUnavailable": "Model AI chưa có trong bảng giá hoặc chưa cấu hình ngưỡng tương đồng.",
+    "scoreStartFailed": "Không thể khởi chạy chấm điểm Top K. Vui lòng thử lại.",
+    "retryConflict": "Mục này hiện không thể chấm lại.",
+    "retryFailed": "Không thể chạy lại chấm điểm cho ứng viên này."
   },
   "apply": {
     "budgetExceeded": "Vị trí này tạm ngưng tiếp nhận hồ sơ do đã hết hạn mức xử lý AI. Vui lòng thử lại sau.",
@@ -642,7 +656,9 @@
       "cvsUploaded": "{actor} đã tải lên {count} CV.",
       "cvParseRetried": "{actor} đã chạy lại phân tích CV.",
       "scoringRunStarted": "{actor} đã khởi chạy Scoring Run cho {count} Application.",
-      "interviewQuestionsRequested": "{actor} đã yêu cầu sinh câu hỏi phỏng vấn cho {count} Application."
+      "interviewQuestionsRequested": "{actor} đã yêu cầu sinh câu hỏi phỏng vấn cho {count} Application.",
+      "rediscoveryScoringStarted": "{actor} đã khởi chạy chấm điểm Rediscovery cho {count} ứng viên (Top {topK}).",
+      "rediscoveryScoreRetried": "{actor} đã chạy lại chấm điểm Rediscovery cho một ứng viên."
     },
     "application": {
       "created": "{actor} đã tạo Application ({source}, Stage {stage}).",

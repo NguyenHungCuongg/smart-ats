@@ -1,23 +1,28 @@
-"""Talent Rediscovery: Job/CV embeddings, Talent Pool vector search, and adding to Job (FR-A1.6).
+"""Talent Rediscovery: Job/CV embeddings, Talent Pool vector search, Top K deep scoring, and adding
+to Job (FR-A1.6, FR-A1.3).
 
-Domain service functions (`arediscover_candidates` for FastAPI, `rediscover_candidates` for Celery
-workers and the Smart Recruitment Agent's `rediscover_candidates` tool) run one pgvector HNSW query
-under PostgreSQL Forced RLS (SAD §5.5, ADR-0005, NFR-PERF-07). Rediscovery never creates
-Applications or sends Candidate communication on its own; only the Recruiter's explicit selection
-endpoint creates Applications (`source = 'REDISCOVERY'`, `stage = 'SCREENING'`).
+Domain service functions (`arediscover_candidates` / `astart_rediscovery_scoring` for FastAPI,
+`rediscover_candidates` / `start_rediscovery_scoring` for Celery workers and the Smart Recruitment
+Agent's `rediscover_candidates` tool) run under PostgreSQL Forced RLS (SAD §5.5, ADR-0005,
+NFR-PERF-07). Rediscovery and Top K deep scoring never create Applications or send Candidate
+communication on their own; only the Recruiter's explicit selection endpoint creates Applications
+(`source = 'REDISCOVERY'`, `stage = 'SCREENING'`).
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import os
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict
 from datetime import datetime
 from typing import Any, Literal
 
+from celery.exceptions import TaskPredicate
 from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, field_validator
 from sqlalchemy import text
@@ -25,24 +30,55 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from app import ai, audit, usage
+from app import ai, audit, events, outbox, storage, usage
 from app.jobs import JobManager, LockedJob
+from app.worker import tenant_task
 from smart_ats_scoring.embedding import (
     DIMENSIONS,
+    Embedder,
+    EmbeddingResult,
     TextEmbedding,
     cv_embedding_text,
     embed_text,
     embedder_from_env,
     job_embedding_text,
+    threshold,
 )
-from smart_ats_scoring.llm import is_transient_error
+from smart_ats_scoring.extraction import ExtractionError, extract_text
+from smart_ats_scoring.llm import UnusableResponse, Usage, is_transient_error, llm_from_env
+from smart_ats_scoring.scoring import PROMPT_VERSION, RUBRIC_VERSION, score
+from smart_ats_scoring.scoring import Weights as ScoringWeights
 
 log = logging.getLogger(__name__)
 
-# FR-A1.6: Top 50 Candidates from Talent Pool per Job.
+# FR-A1.6: Top 50 Candidates from Talent Pool per Job; Top K deep scoring defaults to 20 (1..50).
 MAX_REDISCOVERY_CANDIDATES = 50
+DEFAULT_REDISCOVERY_SCORE_TOP_K = 20
+_REDISCOVERY_SCORE_RETRYABLE_ERRORS: frozenset[str] = ai.RETRYABLE_ERRORS | {"STUCK"}
 
 router = APIRouter(prefix="/api/jobs")
+
+
+class RediscoveryScore(BaseModel):
+    status: Literal["PENDING", "SCORED", "FAILED"]
+    cv_document_id: uuid.UUID
+    model: str
+    embedding_model: str
+    prompt_version: str
+    rubric_version: str
+    technical_score: float | None
+    soft_skills_score: float | None
+    experience_score: float | None
+    total_score: float | None
+    must_have_coverage: float | None
+    must_have_detail: dict[str, Any] | None
+    experience_detail: dict[str, Any] | None
+    rubric_grades: dict[str, Any] | None
+    fit_gap_report: dict[str, Any] | None
+    grounding_rate: float | None
+    error_code: str | None
+    created_at: datetime
+    updated_at: datetime
 
 
 class RediscoveryCandidate(BaseModel):
@@ -53,11 +89,31 @@ class RediscoveryCandidate(BaseModel):
     file_name: str
     last_activity_at: datetime
     similarity: float
+    anomalies: list[str] = []
+    score: RediscoveryScore | None = None
+    stale_score: bool = False
 
 
 class RediscoveryResponse(BaseModel):
     embedding_model: str
+    scoring_running: bool = False
     candidates: list[RediscoveryCandidate]
+
+
+class ScoreRediscoveryRequest(BaseModel):
+    top_k: int = DEFAULT_REDISCOVERY_SCORE_TOP_K
+
+    @field_validator("top_k")
+    @classmethod
+    def _validate_top_k(cls, value: int) -> int:
+        if not (1 <= value <= MAX_REDISCOVERY_CANDIDATES):
+            raise ValueError(f"top_k must be between 1 and {MAX_REDISCOVERY_CANDIDATES}")
+        return value
+
+
+class RediscoveryScoringQueued(BaseModel):
+    job_id: uuid.UUID
+    candidate_ids: list[uuid.UUID]
 
 
 class AddCandidatesRequest(BaseModel):
@@ -130,15 +186,23 @@ def embed_blind_profile(
     return format_vector(embedded.vector), model, embedded
 
 
-_SELECT_JOB_FOR_EMBEDDING = text(
+_SELECT_JOB_SQL = (
     "SELECT id, title, level, status, criteria, criteria_confirmed_at,"
     "  criteria_embedding::text AS criteria_embedding_text, criteria_embedding_model"
     " FROM jobs WHERE id = :job_id"
 )
+_SELECT_JOB_FOR_EMBEDDING = text(_SELECT_JOB_SQL)
+_SELECT_JOB_FOR_SCORING_LOCKED = text(f"{_SELECT_JOB_SQL} FOR UPDATE")
 
 _UPDATE_JOB_EMBEDDING = text(
     "UPDATE jobs SET criteria_embedding = CAST(:embedding AS vector),"
     "  criteria_embedding_model = :model WHERE id = :job_id"
+)
+
+_HAS_PENDING_REDISCOVERY_SCORES = text(
+    "SELECT EXISTS ("
+    "  SELECT 1 FROM rediscovery_scores WHERE job_id = :job_id AND status = 'PENDING'"
+    ")"
 )
 
 _TALENT_POOL_ELIGIBLE = (
@@ -150,24 +214,8 @@ _TALENT_POOL_ELIGIBLE = (
     "  AND c.consent_at IS NOT NULL"
 )
 
-# SAD §5.5, ADR-0005, NFR-PERF-07: single HNSW-indexed SQL query under Forced RLS.
-# Ordering directly by `d.embedding <=> CAST(:job_embedding AS vector)` lets PostgreSQL use
-# `cv_documents_embedding_hnsw_idx`, and `hnsw.iterative_scan = strict_order` ensures pgvector
-# scans past filtered/older CVs until `LIMIT :limit` eligible Candidates are returned.
-# `NOT EXISTS` checks every newer PARSED CV of the Candidate (regardless of embedding) so a
-# stale older CV is never ranked ahead of a newer unembedded CV.
-_REDISCOVERY_QUERY = text(
-    "SELECT"
-    "  c.id AS candidate_id,"
-    "  c.full_name,"
-    "  c.email,"
-    "  d.id AS cv_document_id,"
-    "  d.file_name,"
-    "  c.last_activity_at,"
-    "  (1 - (d.embedding <=> CAST(:job_embedding AS vector))) AS similarity"
-    " FROM cv_documents d"
-    " JOIN candidates c ON c.id = d.candidate_id"
-    " WHERE d.parse_status = 'PARSED'"
+_ELIGIBLE_CV_WHERE = (
+    "d.parse_status = 'PARSED'"
     "  AND d.embedding IS NOT NULL"
     "  AND d.embedding_model = :embedding_model"
     "  AND NOT EXISTS ("
@@ -181,8 +229,149 @@ _REDISCOVERY_QUERY = text(
     "    SELECT 1 FROM applications a"
     "    WHERE a.job_id = :job_id AND a.candidate_id = c.id"
     "  )"
+)
+
+_HAS_ELIGIBLE_CANDIDATES = text(
+    "SELECT EXISTS ("
+    "  SELECT 1 FROM cv_documents d JOIN candidates c ON c.id = d.candidate_id"
+    f"  WHERE {_ELIGIBLE_CV_WHERE}"
+    ")"
+)
+
+# Pure HNSW vector-similarity Top K selection for deep scoring, so newly added high-similarity
+# Talent Pool Candidates are never hidden behind previously SCORED rows.
+_TOP_K_SIMILARITY_QUERY = text(
+    "SELECT c.id AS candidate_id, d.id AS cv_document_id"
+    " FROM cv_documents d"
+    " JOIN candidates c ON c.id = d.candidate_id"
+    f" WHERE {_ELIGIBLE_CV_WHERE}"
     " ORDER BY d.embedding <=> CAST(:job_embedding AS vector) ASC"
     " LIMIT :limit"
+)
+
+# SAD §5.5, ADR-0005, NFR-PERF-07: `top_matches` runs one HNSW-indexed SQL query under Forced RLS
+# (`hnsw.iterative_scan = strict_order`), then LEFT JOINs at most 50 rows with `rediscovery_scores`
+# and re-ranks SCORED Candidates ahead of unscored/PENDING/FAILED ones.
+_REDISCOVERY_QUERY = text(
+    "WITH top_matches AS MATERIALIZED ("
+    "  SELECT"
+    "    c.id AS candidate_id,"
+    "    c.full_name,"
+    "    c.email,"
+    "    d.id AS cv_document_id,"
+    "    d.file_name,"
+    "    c.last_activity_at,"
+    "    CASE WHEN jsonb_typeof(d.blind_profile->'anomalies') = 'array'"
+    "      THEN d.blind_profile->'anomalies' ELSE CAST('[]' AS jsonb) END AS anomalies,"
+    "    (1 - (d.embedding <=> CAST(:job_embedding AS vector))) AS similarity"
+    "  FROM cv_documents d"
+    "  JOIN candidates c ON c.id = d.candidate_id"
+    f"  WHERE {_ELIGIBLE_CV_WHERE}"
+    "  ORDER BY d.embedding <=> CAST(:job_embedding AS vector) ASC"
+    f"  LIMIT {MAX_REDISCOVERY_CANDIDATES}"
+    ")"
+    " SELECT"
+    "  t.candidate_id,"
+    "  t.full_name,"
+    "  t.email,"
+    "  t.cv_document_id,"
+    "  t.file_name,"
+    "  t.last_activity_at,"
+    "  t.anomalies,"
+    "  t.similarity,"
+    "  rs.id AS score_id,"
+    "  rs.status AS score_status,"
+    "  rs.cv_document_id AS scored_cv_document_id,"
+    "  rs.model AS score_model,"
+    "  rs.embedding_model AS score_embedding_model,"
+    "  rs.prompt_version AS score_prompt_version,"
+    "  rs.rubric_version AS score_rubric_version,"
+    "  rs.technical_score,"
+    "  rs.soft_skills_score,"
+    "  rs.experience_score,"
+    "  rs.total_score,"
+    "  rs.must_have_coverage,"
+    "  rs.must_have_detail,"
+    "  rs.experience_detail,"
+    "  rs.rubric_grades,"
+    "  rs.fit_gap_report,"
+    "  rs.grounding_rate,"
+    "  rs.error_code AS score_error_code,"
+    "  rs.created_at AS score_created_at,"
+    "  rs.updated_at AS score_updated_at"
+    " FROM top_matches t"
+    " LEFT JOIN rediscovery_scores rs"
+    "   ON rs.job_id = :job_id AND rs.candidate_id = t.candidate_id"
+    " ORDER BY"
+    "  CASE WHEN rs.status = 'SCORED' THEN 0 ELSE 1 END ASC,"
+    "  CASE WHEN rs.status = 'SCORED' THEN rs.total_score END DESC NULLS LAST,"
+    "  t.similarity DESC,"
+    "  t.candidate_id ASC"
+    " LIMIT :limit"
+)
+
+_UPSERT_REDISCOVERY_SCORES = text(
+    "INSERT INTO rediscovery_scores ("
+    "  tenant_id, job_id, candidate_id, cv_document_id, status,"
+    "  weights, criteria_snapshot, model, embedding_model,"
+    "  prompt_version, rubric_version,"
+    "  technical_score, soft_skills_score, experience_score,"
+    "  must_have_coverage, must_have_detail, experience_detail,"
+    "  total_score, rubric_grades, fit_gap_report, grounding_rate,"
+    "  error_code, attempts, enqueued_at, created_by, created_at, updated_at"
+    ")"
+    " SELECT"
+    "  j.tenant_id, j.id, t.candidate_id, t.cv_document_id, 'PENDING',"
+    "  jsonb_build_object("
+    "    'technical', j.weight_technical,"
+    "    'soft_skills', j.weight_soft_skills,"
+    "    'experience', j.weight_experience"
+    "  ),"
+    "  j.criteria || jsonb_build_object('title', j.title, 'level', j.level),"
+    "  :model, :embedding_model, :prompt_version, :rubric_version,"
+    "  NULL, NULL, NULL,"
+    "  NULL, NULL, NULL,"
+    "  NULL, NULL, NULL, NULL,"
+    "  NULL, 1, now(), :user_id, now(), now()"
+    " FROM jobs j"
+    " CROSS JOIN unnest("
+    "  CAST(:candidate_ids AS uuid[]),"
+    "  CAST(:cv_document_ids AS uuid[])"
+    " ) AS t(candidate_id, cv_document_id)"
+    " WHERE j.id = :job_id"
+    " ON CONFLICT (job_id, candidate_id) DO UPDATE SET"
+    "  cv_document_id = EXCLUDED.cv_document_id,"
+    "  status = 'PENDING',"
+    "  weights = EXCLUDED.weights,"
+    "  criteria_snapshot = EXCLUDED.criteria_snapshot,"
+    "  model = EXCLUDED.model,"
+    "  embedding_model = EXCLUDED.embedding_model,"
+    "  prompt_version = EXCLUDED.prompt_version,"
+    "  rubric_version = EXCLUDED.rubric_version,"
+    "  technical_score = NULL,"
+    "  soft_skills_score = NULL,"
+    "  experience_score = NULL,"
+    "  must_have_coverage = NULL,"
+    "  must_have_detail = NULL,"
+    "  experience_detail = NULL,"
+    "  total_score = NULL,"
+    "  rubric_grades = NULL,"
+    "  fit_gap_report = NULL,"
+    "  grounding_rate = NULL,"
+    "  error_code = NULL,"
+    "  attempts = 1,"
+    "  enqueued_at = now(),"
+    "  created_by = EXCLUDED.created_by,"
+    "  created_at = now(),"
+    "  updated_at = now()"
+)
+
+_SELECT_REDISCOVERY_SCORE_BY_ID = text(
+    "SELECT status, cv_document_id, model, embedding_model, prompt_version, rubric_version,"
+    "  technical_score, soft_skills_score, experience_score, total_score,"
+    "  must_have_coverage, must_have_detail, experience_detail, rubric_grades,"
+    "  fit_gap_report, grounding_rate, error_code, created_at, updated_at"
+    " FROM rediscovery_scores WHERE id = :id"
 )
 
 
@@ -194,6 +383,62 @@ def _require_embedding_model() -> str:
             "The embedding model is not configured or has no price in the ledger",
         )
     return model
+
+
+def _validate_scoring_models(model: str, embedding_model: str) -> tuple[str, str]:
+    if not (model and embedding_model and usage.priced(model) and usage.priced(embedding_model)):
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "The AI model has no price in the ledger"
+        )
+    if threshold(embedding_model) is None:
+        log.error("no similarity threshold for model %s in THRESHOLDS", embedding_model)
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "The embedding model has no similarity threshold"
+        )
+    return model, embedding_model
+
+
+def _require_scoring_models() -> tuple[str, str]:
+    return _validate_scoring_models(
+        os.environ.get("LLM_REASONING_MODEL", "").strip(),
+        os.environ.get("EMBEDDING_MODEL", "").strip(),
+    )
+
+
+def _validate_job_for_scoring(job: Any, has_pending: bool, top_k: int) -> None:
+    if not (1 <= top_k <= MAX_REDISCOVERY_CANDIDATES):
+        raise ValueError(f"top_k must be between 1 and {MAX_REDISCOVERY_CANDIDATES}")
+    if job is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Job not found")
+    if job.status == "ARCHIVED":
+        raise HTTPException(status.HTTP_409_CONFLICT, "An archived Job is read-only")
+    if job.criteria_confirmed_at is None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Confirm the Job's criteria first")
+    if has_pending:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "Rediscovery scoring is already running for this Job"
+        )
+
+
+def _upsert_score_params(
+    job_id: uuid.UUID,
+    rows: Sequence[Any],
+    model: str,
+    embedding_model: str,
+    user_id: uuid.UUID,
+) -> tuple[list[uuid.UUID], dict[str, Any]]:
+    candidate_ids = [row.candidate_id for row in rows]
+    cv_document_ids = [row.cv_document_id for row in rows]
+    return candidate_ids, {
+        "job_id": job_id,
+        "candidate_ids": candidate_ids,
+        "cv_document_ids": cv_document_ids,
+        "model": model,
+        "embedding_model": embedding_model,
+        "prompt_version": PROMPT_VERSION,
+        "rubric_version": RUBRIC_VERSION,
+        "user_id": user_id,
+    }
 
 
 def _validate_job_and_model(job: Any) -> tuple[str, str | None]:
@@ -218,6 +463,32 @@ def _job_criteria_text(job: Any) -> str:
     return embed_input
 
 
+def _map_score(row: Any) -> RediscoveryScore | None:
+    if row.score_id is None:
+        return None
+    return RediscoveryScore(
+        status=row.score_status,
+        cv_document_id=row.scored_cv_document_id,
+        model=row.score_model,
+        embedding_model=row.score_embedding_model,
+        prompt_version=row.score_prompt_version,
+        rubric_version=row.score_rubric_version,
+        technical_score=row.technical_score,
+        soft_skills_score=row.soft_skills_score,
+        experience_score=row.experience_score,
+        total_score=row.total_score,
+        must_have_coverage=row.must_have_coverage,
+        must_have_detail=row.must_have_detail,
+        experience_detail=row.experience_detail,
+        rubric_grades=row.rubric_grades,
+        fit_gap_report=row.fit_gap_report,
+        grounding_rate=row.grounding_rate,
+        error_code=row.score_error_code,
+        created_at=row.score_created_at,
+        updated_at=row.score_updated_at,
+    )
+
+
 def _map_candidates(rows: Any) -> list[RediscoveryCandidate]:
     return [
         RediscoveryCandidate(
@@ -228,9 +499,83 @@ def _map_candidates(rows: Any) -> list[RediscoveryCandidate]:
             file_name=row.file_name,
             last_activity_at=row.last_activity_at,
             similarity=round(float(row.similarity), 4),
+            anomalies=list(row.anomalies or []),
+            score=_map_score(row),
+            stale_score=(
+                row.score_id is not None and row.scored_cv_document_id != row.cv_document_id
+            ),
         )
         for row in rows
     ]
+
+
+async def _ensure_job_embedding_async(
+    db: AsyncSession, job: Any, job_id: uuid.UUID, user_id: uuid.UUID | None
+) -> tuple[str, str]:
+    embedding_model, cached_vector = _validate_job_and_model(job)
+    if cached_vector is not None:
+        return embedding_model, cached_vector
+    embed_input = _job_criteria_text(job)
+    await usage.check_budget(db, {"EMBEDDING": 1})
+    try:
+        embedder = embedder_from_env(embedding_model, max_retries=0)
+    except LookupError as exc:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "The embedding model has no similarity threshold",
+        ) from exc
+    if await ai.is_degraded_async():
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "The AI service is temporarily unavailable",
+        )
+    try:
+        embedded = await asyncio.to_thread(embed_text, embed_input, embedder)
+    except Exception as exc:
+        if is_transient_error(exc):
+            log.warning("transient error embedding criteria for job %s: %s", job_id, type(exc))
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "The AI service is temporarily unavailable",
+            ) from exc
+        raise
+    vector_literal = format_vector(embedded.vector)
+    await db.execute(
+        _UPDATE_JOB_EMBEDDING,
+        {"job_id": job_id, "embedding": vector_literal, "model": embedding_model},
+    )
+    await usage.arecord(db, user_id, "EMBEDDING", embedded.usage, "job", job_id)
+    return embedding_model, vector_literal
+
+
+def _ensure_job_embedding_sync(
+    session: Session,
+    tenant_id: uuid.UUID,
+    job: Any,
+    job_id: uuid.UUID,
+    user_id: uuid.UUID | None,
+) -> tuple[str, str]:
+    embedding_model, cached_vector = _validate_job_and_model(job)
+    if cached_vector is not None:
+        return embedding_model, cached_vector
+    embed_input = _job_criteria_text(job)
+    usage.check_budget_sync(session, {"EMBEDDING": 1})
+    try:
+        embedder = embedder_from_env(embedding_model, max_retries=0)
+    except LookupError as exc:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "The embedding model has no similarity threshold",
+        ) from exc
+    with ai.llm_call(session, tenant_id):
+        embedded = embed_text(embed_input, embedder)
+    vector_literal = format_vector(embedded.vector)
+    session.execute(
+        _UPDATE_JOB_EMBEDDING,
+        {"job_id": job_id, "embedding": vector_literal, "model": embedding_model},
+    )
+    usage.record(session, user_id, "EMBEDDING", embedded.usage, "job", job_id)
+    return embedding_model, vector_literal
 
 
 async def arediscover_candidates(
@@ -243,40 +588,7 @@ async def arediscover_candidates(
     """Async Talent Rediscovery domain service for REST API routes."""
     bounded_limit = max(1, min(limit, MAX_REDISCOVERY_CANDIDATES))
     job = (await db.execute(_SELECT_JOB_FOR_EMBEDDING, {"job_id": job_id})).one_or_none()
-    embedding_model, cached_vector = _validate_job_and_model(job)
-    if cached_vector is not None:
-        vector_literal = cached_vector
-    else:
-        embed_input = _job_criteria_text(job)
-        await usage.check_budget(db, {"EMBEDDING": 1})
-        try:
-            embedder = embedder_from_env(embedding_model, max_retries=0)
-        except LookupError as exc:
-            raise HTTPException(
-                status.HTTP_503_SERVICE_UNAVAILABLE,
-                "The embedding model has no similarity threshold",
-            ) from exc
-        if await ai.is_degraded_async():
-            raise HTTPException(
-                status.HTTP_503_SERVICE_UNAVAILABLE,
-                "The AI service is temporarily unavailable",
-            )
-        try:
-            embedded = await asyncio.to_thread(embed_text, embed_input, embedder)
-        except Exception as exc:
-            if is_transient_error(exc):
-                log.warning("transient error embedding criteria for job %s: %s", job_id, type(exc))
-                raise HTTPException(
-                    status.HTTP_503_SERVICE_UNAVAILABLE,
-                    "The AI service is temporarily unavailable",
-                ) from exc
-            raise
-        vector_literal = format_vector(embedded.vector)
-        await db.execute(
-            _UPDATE_JOB_EMBEDDING,
-            {"job_id": job_id, "embedding": vector_literal, "model": embedding_model},
-        )
-        await usage.arecord(db, user_id, "EMBEDDING", embedded.usage, "job", job_id)
+    embedding_model, vector_literal = await _ensure_job_embedding_async(db, job, job_id, user_id)
 
     await db.execute(text("SET LOCAL hnsw.iterative_scan = strict_order"))
     rows = (
@@ -290,8 +602,10 @@ async def arediscover_candidates(
             },
         )
     ).all()
+    scoring_running = bool(await db.scalar(_HAS_PENDING_REDISCOVERY_SCORES, {"job_id": job_id}))
     return RediscoveryResponse(
         embedding_model=embedding_model,
+        scoring_running=scoring_running,
         candidates=_map_candidates(rows),
     )
 
@@ -307,27 +621,9 @@ def rediscover_candidates(
     """Sync Talent Rediscovery service for Celery workers and Agent `rediscover_candidates`."""
     bounded_limit = max(1, min(limit, MAX_REDISCOVERY_CANDIDATES))
     job = session.execute(_SELECT_JOB_FOR_EMBEDDING, {"job_id": job_id}).one_or_none()
-    embedding_model, cached_vector = _validate_job_and_model(job)
-    if cached_vector is not None:
-        vector_literal = cached_vector
-    else:
-        embed_input = _job_criteria_text(job)
-        usage.check_budget_sync(session, {"EMBEDDING": 1})
-        try:
-            embedder = embedder_from_env(embedding_model, max_retries=0)
-        except LookupError as exc:
-            raise HTTPException(
-                status.HTTP_503_SERVICE_UNAVAILABLE,
-                "The embedding model has no similarity threshold",
-            ) from exc
-        with ai.llm_call(session, tenant_id):
-            embedded = embed_text(embed_input, embedder)
-        vector_literal = format_vector(embedded.vector)
-        session.execute(
-            _UPDATE_JOB_EMBEDDING,
-            {"job_id": job_id, "embedding": vector_literal, "model": embedding_model},
-        )
-        usage.record(session, user_id, "EMBEDDING", embedded.usage, "job", job_id)
+    embedding_model, vector_literal = _ensure_job_embedding_sync(
+        session, tenant_id, job, job_id, user_id
+    )
 
     session.execute(text("SET LOCAL hnsw.iterative_scan = strict_order"))
     rows = session.execute(
@@ -339,19 +635,216 @@ def rediscover_candidates(
             "limit": bounded_limit,
         },
     ).all()
+    scoring_running = bool(session.scalar(_HAS_PENDING_REDISCOVERY_SCORES, {"job_id": job_id}))
     return RediscoveryResponse(
         embedding_model=embedding_model,
+        scoring_running=scoring_running,
         candidates=_map_candidates(rows),
     )
 
 
+async def astart_rediscovery_scoring(
+    db: AsyncSession,
+    tenant_id: uuid.UUID,
+    job_id: uuid.UUID,
+    user_id: uuid.UUID,
+    *,
+    top_k: int = DEFAULT_REDISCOVERY_SCORE_TOP_K,
+    actor_type: Literal["USER", "AGENT"] = "USER",
+    ip: str | None = None,
+) -> RediscoveryScoringQueued:
+    """Queue 3-axis deep scoring (FR-A1.3) for the Top K Rediscovery Candidates (async)."""
+    job = (await db.execute(_SELECT_JOB_FOR_EMBEDDING, {"job_id": job_id})).one_or_none()
+    has_pending = bool(await db.scalar(_HAS_PENDING_REDISCOVERY_SCORES, {"job_id": job_id}))
+    _validate_job_for_scoring(job, has_pending, top_k)
+    model, embedding_model = _require_scoring_models()
+    if not await db.scalar(
+        _HAS_ELIGIBLE_CANDIDATES, {"job_id": job_id, "embedding_model": embedding_model}
+    ):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "The Job has no eligible Talent Pool Candidates to score"
+        )
+    if job is not None and (
+        job.criteria_embedding_text is None or job.criteria_embedding_model != embedding_model
+    ):
+        await usage.check_budget(db, {"SCORING": 1, "EMBEDDING": 2})
+    _, vector_literal = await _ensure_job_embedding_async(db, job, job_id, user_id)
+
+    await db.execute(text("SET LOCAL hnsw.iterative_scan = strict_order"))
+    rows = (
+        await db.execute(
+            _TOP_K_SIMILARITY_QUERY,
+            {
+                "job_id": job_id,
+                "job_embedding": vector_literal,
+                "embedding_model": embedding_model,
+                "limit": top_k,
+            },
+        )
+    ).all()
+    if not rows:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "The Job has no eligible Talent Pool Candidates to score"
+        )
+    await usage.check_budget(db, {"SCORING": len(rows), "EMBEDDING": len(rows)})
+
+    candidate_ids, params = _upsert_score_params(job_id, rows, model, embedding_model, user_id)
+    await db.execute(_UPSERT_REDISCOVERY_SCORES, params)
+    await audit.arecord(
+        db,
+        actor_type=actor_type,
+        actor_user_id=user_id,
+        action="job.rediscovery_scoring_started",
+        entity_id=job_id,
+        after={"top_k": top_k, "candidate_count": len(candidate_ids)},
+        ip=ip,
+    )
+    outbox.enqueue_after_commit(
+        db,
+        score_candidate,
+        *[(str(tenant_id), str(job_id), str(cid)) for cid in candidate_ids],
+    )
+    return RediscoveryScoringQueued(job_id=job_id, candidate_ids=candidate_ids)
+
+
+def start_rediscovery_scoring(
+    session: Session,
+    tenant_id: uuid.UUID,
+    job_id: uuid.UUID,
+    user_id: uuid.UUID,
+    *,
+    top_k: int = DEFAULT_REDISCOVERY_SCORE_TOP_K,
+    actor_type: Literal["USER", "AGENT"] = "USER",
+) -> RediscoveryScoringQueued:
+    """Sync domain service for Agent's `rediscover_candidates` tool to trigger Top K scoring."""
+    job = session.execute(_SELECT_JOB_FOR_SCORING_LOCKED, {"job_id": job_id}).one_or_none()
+    has_pending = bool(session.scalar(_HAS_PENDING_REDISCOVERY_SCORES, {"job_id": job_id}))
+    _validate_job_for_scoring(job, has_pending, top_k)
+    model, embedding_model = _require_scoring_models()
+    if not session.scalar(
+        _HAS_ELIGIBLE_CANDIDATES, {"job_id": job_id, "embedding_model": embedding_model}
+    ):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "The Job has no eligible Talent Pool Candidates to score"
+        )
+    if job is not None and (
+        job.criteria_embedding_text is None or job.criteria_embedding_model != embedding_model
+    ):
+        usage.check_budget_sync(session, {"SCORING": 1, "EMBEDDING": 2})
+    _, vector_literal = _ensure_job_embedding_sync(session, tenant_id, job, job_id, user_id)
+
+    session.execute(text("SET LOCAL hnsw.iterative_scan = strict_order"))
+    rows = session.execute(
+        _TOP_K_SIMILARITY_QUERY,
+        {
+            "job_id": job_id,
+            "job_embedding": vector_literal,
+            "embedding_model": embedding_model,
+            "limit": top_k,
+        },
+    ).all()
+    if not rows:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "The Job has no eligible Talent Pool Candidates to score"
+        )
+    usage.check_budget_sync(session, {"SCORING": len(rows), "EMBEDDING": len(rows)})
+
+    candidate_ids, params = _upsert_score_params(job_id, rows, model, embedding_model, user_id)
+    session.execute(_UPSERT_REDISCOVERY_SCORES, params)
+    audit.record(
+        session,
+        actor_type=actor_type,
+        actor_user_id=user_id,
+        action="job.rediscovery_scoring_started",
+        entity_id=job_id,
+        after={"top_k": top_k, "candidate_count": len(candidate_ids)},
+    )
+    outbox.enqueue_after_commit(
+        session,
+        score_candidate,
+        *[(str(tenant_id), str(job_id), str(cid)) for cid in candidate_ids],
+    )
+    return RediscoveryScoringQueued(job_id=job_id, candidate_ids=candidate_ids)
+
+
 @router.get("/{job_id}/rediscovery")
 async def get_rediscovery(job_id: uuid.UUID, auth: JobManager) -> RediscoveryResponse:
-    """Top 50 matching Talent Pool Candidates for a confirmed Job (FR-A1.6).
+    """Top 50 matching Talent Pool Candidates for a confirmed Job, re-ranked by deep score.
 
-    Never creates Applications or sends Candidate emails.
+    Never creates Applications or sends Candidate emails (FR-A1.6).
     """
     return await arediscover_candidates(auth.db, job_id, auth.user_id)
+
+
+@router.post("/{job_id}/rediscovery/score", status_code=status.HTTP_202_ACCEPTED)
+async def score_rediscovery(
+    job_id: uuid.UUID,
+    auth: LockedJob,
+    body: ScoreRediscoveryRequest | None = None,
+) -> RediscoveryScoringQueued:
+    """Queue 3-axis deep scoring (FR-A1.3) for Top K Rediscovery Candidates on queue llm."""
+    top_k = body.top_k if body is not None else DEFAULT_REDISCOVERY_SCORE_TOP_K
+    return await astart_rediscovery_scoring(
+        auth.db,
+        auth.tenant_id,
+        job_id,
+        auth.user_id,
+        top_k=top_k,
+        actor_type="USER",
+        ip=auth.ip,
+    )
+
+
+@router.post(
+    "/{job_id}/rediscovery/scores/{candidate_id}/retry",
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def retry_rediscovery_score(
+    job_id: uuid.UUID, candidate_id: uuid.UUID, auth: LockedJob
+) -> RediscoveryScore:
+    """Re-enqueue one failed Rediscovery score whose failure was transient or stuck."""
+    row = (
+        await auth.db.execute(
+            text(
+                "SELECT id, status, error_code, model, embedding_model"
+                " FROM rediscovery_scores"
+                " WHERE job_id = :job_id AND candidate_id = :candidate_id"
+                " FOR UPDATE"
+            ),
+            {"job_id": job_id, "candidate_id": candidate_id},
+        )
+    ).one_or_none()
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Rediscovery score not found")
+    if row.status != "FAILED" or row.error_code not in _REDISCOVERY_SCORE_RETRYABLE_ERRORS:
+        raise HTTPException(status.HTTP_409_CONFLICT, "The rediscovery score cannot be retried")
+    _validate_scoring_models(row.model, row.embedding_model)
+    await usage.check_budget(auth.db, {"SCORING": 1, "EMBEDDING": 1})
+    await auth.db.execute(
+        text(
+            "UPDATE rediscovery_scores SET status = 'PENDING', error_code = NULL,"
+            "  attempts = 1, enqueued_at = now(), created_by = :user_id, updated_at = now()"
+            " WHERE id = :id"
+        ),
+        {"id": row.id, "user_id": auth.user_id},
+    )
+    await audit.arecord(
+        auth.db,
+        actor_type="USER",
+        actor_user_id=auth.user_id,
+        action="job.rediscovery_score_retried",
+        entity_id=job_id,
+        before={"status": row.status, "error_code": row.error_code},
+        after={"candidate_id": str(candidate_id), "status": "PENDING", "error_code": None},
+        ip=auth.ip,
+    )
+    outbox.enqueue_after_commit(
+        auth.db,
+        score_candidate,
+        (str(auth.tenant_id), str(job_id), str(candidate_id)),
+    )
+    refreshed = (await auth.db.execute(_SELECT_REDISCOVERY_SCORE_BY_ID, {"id": row.id})).one()
+    return RediscoveryScore(**refreshed._mapping)
 
 
 @router.post("/{job_id}/rediscovery/applications", status_code=status.HTTP_201_CREATED)
@@ -466,3 +959,169 @@ async def add_rediscovery_applications(
         {"ids": body.candidate_ids},
     )
     return AddCandidatesResponse(created=created)
+
+
+class _Billed:
+    """An Embedder that bills each call as it returns (FR-C1.4)."""
+
+    def __init__(self, embedder: Embedder, bill: Callable[[Usage], None]) -> None:
+        self.model = embedder.model
+        self.embedder, self.bill = embedder, bill
+
+    def embed(self, texts: list[str]) -> EmbeddingResult:
+        result = self.embedder.embed(texts)
+        self.bill(result.usage)
+        return result
+
+
+@tenant_task(
+    name="rediscovery.score_candidate",
+    queue="llm",
+    max_retries=len(ai.RETRY_BACKOFF_SECONDS),
+)
+def score_candidate(tenant_id: uuid.UUID, session: Session, job_id: str, candidate_id: str) -> None:
+    """Deep-score one Talent Pool Candidate against a Job's frozen snapshot (FR-A1.6, FR-A1.3)."""
+    row = session.execute(
+        text(
+            "SELECT rs.id, rs.job_id, rs.candidate_id, rs.criteria_snapshot, rs.weights,"
+            "  rs.model, rs.embedding_model, rs.created_at, rs.created_by,"
+            "  d.parsed_profile, d.storage_key AS cv_key, j.jd_document_key AS jd_key"
+            " FROM rediscovery_scores rs"
+            " JOIN cv_documents d ON d.id = rs.cv_document_id"
+            " JOIN jobs j ON j.id = rs.job_id"
+            " WHERE rs.job_id = :job_id AND rs.candidate_id = :candidate_id"
+            "  AND rs.status = 'PENDING'"
+            " FOR UPDATE OF rs"
+        ),
+        {"job_id": job_id, "candidate_id": candidate_id},
+    ).one_or_none()
+    if row is None:
+        return  # redelivered (acks_late) after it finished
+
+    error = None
+    try:
+        cv_text = extract_text(storage.get(row.cv_key))
+        jd_text = extract_text(storage.get(row.jd_key)) if row.jd_key else ""
+    except ExtractionError as e:
+        error = e.code
+    except Exception:
+        log.exception("reading the documents of rediscovery score %s failed", row.id)
+        error = "READ_FAILED"
+
+    if error is None:
+        try:
+            llm = llm_from_env(row.model, max_retries=0)
+            embedder = embedder_from_env(row.embedding_model, max_retries=0)
+            with ai.llm_call(session, tenant_id):
+                result = score(
+                    row.criteria_snapshot,
+                    row.parsed_profile,
+                    cv_text,
+                    jd_text,
+                    llm,
+                    _Billed(
+                        embedder,
+                        lambda embedding_usage: usage.record(
+                            session,
+                            row.created_by,
+                            "EMBEDDING",
+                            embedding_usage,
+                            "rediscovery_score",
+                            row.id,
+                        ),
+                    ),
+                    row.created_at.date(),
+                    ScoringWeights(**row.weights),
+                )
+        except TaskPredicate:
+            raise
+        except Exception as e:
+            if is_transient_error(e):
+                log.warning(
+                    "transient error scoring rediscovery score %s: %s",
+                    row.id,
+                    type(e).__name__,
+                )
+                error = ai.retry_transient_error(e)
+            else:
+                log.exception("scoring rediscovery score %s failed", row.id)
+                error = "SCORING_FAILED"
+                if isinstance(e, UnusableResponse):
+                    usage.record(
+                        session,
+                        row.created_by,
+                        "SCORING",
+                        e.usage,
+                        "rediscovery_score",
+                        row.id,
+                    )
+
+    if error is None:
+        usage.record(session, row.created_by, "SCORING", result.usage, "rediscovery_score", row.id)
+        coverage = result.coverage
+        session.execute(
+            text(
+                "UPDATE rediscovery_scores SET status = 'SCORED', technical_score = :technical,"
+                "  soft_skills_score = :soft_skills, experience_score = :experience,"
+                "  total_score = :total, must_have_coverage = :coverage,"
+                "  must_have_detail = CAST(:detail AS jsonb),"
+                "  experience_detail = CAST(:timeline AS jsonb),"
+                "  rubric_grades = CAST(:rubric AS jsonb),"
+                "  fit_gap_report = CAST(:report AS jsonb), grounding_rate = :grounding,"
+                "  error_code = NULL, updated_at = now()"
+                " WHERE id = :id"
+            ),
+            {
+                "id": row.id,
+                "technical": result.technical,
+                "soft_skills": result.soft_skills,
+                "experience": result.experience,
+                "total": result.total,
+                "coverage": coverage.ratio,
+                "detail": json.dumps(coverage.detail),
+                "timeline": json.dumps(asdict(result.timeline)),
+                "rubric": json.dumps(result.rubric),
+                "report": json.dumps(result.fit_gap_report),
+                "grounding": result.grounding_rate,
+            },
+        )
+        events.publish(
+            session,
+            row.created_by,
+            "rediscovery.result",
+            {
+                "job_id": str(row.job_id),
+                "candidate_id": str(row.candidate_id),
+                "status": "SCORED",
+            },
+        )
+    else:
+        fail_score(session, row.id, row.created_by, row.job_id, row.candidate_id, error)
+
+
+def fail_score(
+    session: Session,
+    score_id: uuid.UUID,
+    user_id: uuid.UUID,
+    job_id: uuid.UUID,
+    candidate_id: uuid.UUID,
+    error: str,
+) -> None:
+    """End a Rediscovery score as FAILED with error and notify the requester over SSE."""
+    session.execute(
+        text(
+            "UPDATE rediscovery_scores SET status = 'FAILED', error_code = :code,"
+            "  updated_at = now() WHERE id = :id"
+        ),
+        {"id": score_id, "code": error},
+    )
+    events.publish(
+        session,
+        user_id,
+        "rediscovery.result",
+        {
+            "job_id": str(job_id),
+            "candidate_id": str(candidate_id),
+            "status": "FAILED",
+        },
+    )

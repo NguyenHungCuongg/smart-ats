@@ -38,6 +38,7 @@ def test_check_loads_every_task_module_itself() -> None:
             "apply.parse_cv",
             "emails.send_email",
             "jobs.parse",
+            "rediscovery.score_candidate",
             "scoring_runs.generate_interview_questions",
             "scoring_runs.score_application",
             "sweep.stuck_rows",

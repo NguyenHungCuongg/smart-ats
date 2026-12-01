@@ -302,6 +302,35 @@ Index `(tenant_id, email)`: tìm lời mời đang chờ của một email.
 
 `UNIQUE (tenant_id, id)` · Khóa ngoại ghép `(tenant_id, score_result_id)` → `score_results(tenant_id, id)` và `(tenant_id, created_by)` → `users(tenant_id, id)`.
 
+### `rediscovery_scores`
+
+| Cột                                                    | Kiểu                      | Ghi chú                                                                                                                                                             |
+| ------------------------------------------------------ | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| id                                                     | uuid PK                   |                                                                                                                                                                     |
+| tenant_id                                              | uuid NN                   |                                                                                                                                                                     |
+| job_id                                                 | uuid FK → jobs NN         | **UQ (`job_id`, `candidate_id`)** — khóa tự nhiên kiêm khóa chống trùng; index `(tenant_id, job_id)`                                                                |
+| candidate_id                                           | uuid FK → candidates NN   | Candidate trong Talent Pool được chấm điểm trước khi trở thành Application (FR-A1.6)                                                                                |
+| cv_document_id                                         | uuid FK → cv_documents NN | CV `PARSED` mới nhất tại thời điểm chấm; so sánh với CV mới nhất hiện hành để xác định cờ `stale_score`                                                             |
+| status                                                 | text NN                   | `PENDING`, `SCORED`, `FAILED`; dòng kiểu outbox (SAD §6), ghi đè tại chỗ khi chấm lại Top K                                                                         |
+| weights                                                | jsonb NN                  | snapshot đóng băng `{technical, soft_skills, experience}` từ `jobs.weight_*`, dạng phân số                                                                          |
+| criteria_snapshot                                      | jsonb NN                  | snapshot đóng băng: `jobs.criteria` cộng `title`, `level`                                                                                                           |
+| model, embedding_model, prompt_version, rubric_version | text NN                   | đóng băng model suy luận, model embedding và phiên bản prompt/rubric (ADR-0006)                                                                                     |
+| technical_score, soft_skills_score, experience_score   | numeric(5,2)              | 0–100, đồng bộ cấu trúc với `score_results` (FR-A1.3)                                                                                                               |
+| must_have_coverage                                     | numeric(4,3)              | 0–1, tất định                                                                                                                                                       |
+| must_have_detail                                       | jsonb                     | `{matched, missing, matches}`                                                                                                                                       |
+| experience_detail                                      | jsonb                     | `{entries, total_months, unreadable}`                                                                                                                               |
+| total_score                                            | numeric(5,2)              | 0–100; dùng để xếp hạng lại danh sách Rediscovery (`total_score DESC`)                                                                                              |
+| rubric_grades                                          | jsonb                     | điểm thô 1–5 của từng trục kèm lý do và Evidence                                                                                                                    |
+| fit_gap_report                                         | jsonb                     | strengths / gaps / recommendations kèm Evidence                                                                                                                     |
+| grounding_rate                                         | numeric(4,3)              | tỷ lệ Evidence tìm thấy trong văn bản gốc                                                                                                                           |
+| error_code                                             | text                      | khi `FAILED`: mã của Document Extraction, `READ_FAILED`, `SCORING_FAILED`, `LLM_UNAVAILABLE` (FR-C2.3) hoặc `STUCK` (SAD §6); hai mã sau cho phép chạy lại thủ công |
+| attempts                                               | int NN default 0          | số lần enqueue task chấm, kể cả lần đầu (SAD §6)                                                                                                                    |
+| enqueued_at                                            | timestamptz               | lần enqueue gần nhất; lượt quét `beat` dựa vào đây để biết dòng `PENDING` bị treo (SAD §6)                                                                          |
+| created_by                                             | uuid FK → users NN        | Member khởi chạy hoặc chạy lại (nhận sự kiện SSE `rediscovery.result`)                                                                                              |
+| created_at, updated_at                                 | timestamptz NN            |                                                                                                                                                                     |
+
+`UNIQUE (tenant_id, id)` · Khóa ngoại ghép `(tenant_id, job_id)` → `jobs(tenant_id, id)`, `(tenant_id, candidate_id)` → `candidates(tenant_id, id)`, `(tenant_id, cv_document_id)` → `cv_documents(tenant_id, id)` và `(tenant_id, created_by)` → `users(tenant_id, id)`.
+
 ---
 
 ## 5. Agent (tất cả RLS, trừ các bảng checkpoint của LangGraph)
@@ -499,6 +528,7 @@ Vì RLS bị force, policy ràng buộc cả `ats_owner`: một hàm `SECURITY D
 - Index bắt đầu bằng `(tenant_id, …)` trên mọi bảng tenant.
 - `applications (tenant_id, job_id, stage)` cho Kanban board.
 - `score_results UNIQUE (scoring_run_id, application_id)`.
+- `rediscovery_scores UNIQUE (job_id, candidate_id)` và `(tenant_id, job_id)`.
 - `scoring_runs (tenant_id, job_id, created_at)` cho run mới nhất của Job.
 - `cv_documents UNIQUE (tenant_id, sha256)`, `(tenant_id, candidate_id, created_at DESC, id DESC)` (tìm CV `PARSED` mới nhất mỗi Candidate cho Rediscovery) và HNSW trên `embedding vector_cosine_ops`.
 - `candidates UNIQUE (tenant_id, email) WHERE email IS NOT NULL`.

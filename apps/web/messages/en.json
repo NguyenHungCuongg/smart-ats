@@ -523,7 +523,21 @@
     "loadFailed": "Couldn't search the Talent Pool. Please try again.",
     "notEligible": "One or more selected candidates are no longer eligible in the Talent Pool.",
     "conflict": "One or more candidates already have an Application for this Job, or the Job is archived.",
-    "addFailed": "Couldn't add candidates to the Job. Please try again."
+    "addFailed": "Couldn't add candidates to the Job. Please try again.",
+    "topKLabel": "Top K to score",
+    "scoreTopK": "Score Top {count}",
+    "scoringStart": "Starting scoring…",
+    "scoringQueued": "Queued {count, plural, one {# candidate} other {# candidates}} for 3-axis scoring.",
+    "scoringRunning": "Scoring Top K Rediscovery candidates…",
+    "scoringOne": "Running 3-axis scoring…",
+    "staleScore": "CV changed",
+    "retryScore": "Retry scoring",
+    "retryScoreCandidate": "Retry scoring {name}",
+    "scoreConflict": "Rediscovery scoring is already running, criteria aren't confirmed, the Job is archived, or there are no matching candidates.",
+    "scoreUnavailable": "The AI model isn't priced or lacks a similarity threshold.",
+    "scoreStartFailed": "Couldn't start Top K scoring. Please try again.",
+    "retryConflict": "This score cannot be retried right now.",
+    "retryFailed": "Couldn't retry scoring for this candidate."
   },
   "apply": {
     "budgetExceeded": "Applications for this position are temporarily paused. Please try again later.",
@@ -642,7 +656,9 @@
       "cvsUploaded": "{actor} uploaded {count, plural, one {# CV} other {# CVs}}.",
       "cvParseRetried": "{actor} retried parsing a CV.",
       "scoringRunStarted": "{actor} started a Scoring Run for {count, plural, one {# Application} other {# Applications}}.",
-      "interviewQuestionsRequested": "{actor} requested interview questions for {count, plural, one {# Application} other {# Applications}}."
+      "interviewQuestionsRequested": "{actor} requested interview questions for {count, plural, one {# Application} other {# Applications}}.",
+      "rediscoveryScoringStarted": "{actor} started Rediscovery scoring for {count, plural, one {# candidate} other {# candidates}} (Top {topK}).",
+      "rediscoveryScoreRetried": "{actor} retried Rediscovery scoring for a candidate."
     },
     "application": {
       "created": "{actor} created the Application ({source}, Stage {stage}).",

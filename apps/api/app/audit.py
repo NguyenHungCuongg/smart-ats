@@ -38,6 +38,8 @@ AuditAction = Literal[
     "job.cv_parse_retried",
     "job.scoring_run_started",
     "job.interview_questions_requested",
+    "job.rediscovery_scoring_started",
+    "job.rediscovery_score_retried",
     "application.created",
     "application.stage_changed",
     "application.score_retried",
@@ -61,7 +63,11 @@ ACTIONS: frozenset[str] = frozenset(get_args(AuditAction))
 
 # FR-A0 & Experiment 3 invariant: before a Recruiter Decision, an Agent only creates derived data.
 AGENT_ALLOWED_ACTIONS: frozenset[str] = frozenset(
-    {"job.scoring_run_started", "job.interview_questions_requested"}
+    {
+        "job.scoring_run_started",
+        "job.interview_questions_requested",
+        "job.rediscovery_scoring_started",
+    }
 )
 
 _INSERT_AUDIT_LOG = text(

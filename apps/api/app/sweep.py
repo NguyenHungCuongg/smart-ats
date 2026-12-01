@@ -14,7 +14,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app import emails, jobs, outbox, scoring_runs, uploads
+from app import emails, jobs, outbox, rediscovery, scoring_runs, uploads
 from app.db import sync_engine
 from app.worker import celery_app, tenant_task
 
@@ -123,6 +123,25 @@ def tenant(tenant_id: uuid.UUID, session: Session) -> None:
         else:
             question_sets.append((tid, str(qset.score_result_id)))
     outbox.enqueue_after_commit(session, scoring_runs.generate_interview_questions, *question_sets)
+
+    rediscovery_scores = []
+    for rscore in _stuck(
+        session,
+        "rediscovery_scores",
+        "attempts",
+        "enqueued_at",
+        "SELECT id, job_id, candidate_id, created_by, attempts"
+        " FROM rediscovery_scores"
+        " WHERE status = 'PENDING' AND enqueued_at < now() - :after"
+        " FOR NO KEY UPDATE SKIP LOCKED",
+    ):
+        if rscore.attempts >= MAX_ATTEMPTS:
+            rediscovery.fail_score(
+                session, rscore.id, rscore.created_by, rscore.job_id, rscore.candidate_id, "STUCK"
+            )
+        else:
+            rediscovery_scores.append((tid, str(rscore.job_id), str(rscore.candidate_id)))
+    outbox.enqueue_after_commit(session, rediscovery.score_candidate, *rediscovery_scores)
 
     sends = []
     for email in _stuck(

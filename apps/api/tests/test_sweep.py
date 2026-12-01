@@ -12,7 +12,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 
-from app import emails, jobs, scoring_runs, storage, sweep, uploads
+from app import emails, jobs, rediscovery, scoring_runs, storage, sweep, uploads
 from app.db import sync_engine, tenant_session
 from app.main import app
 from smart_ats_scoring import pricing
@@ -53,6 +53,7 @@ def enqueued(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, tuple[str, ...]
         uploads.parse_cv,
         scoring_runs.score_application,
         scoring_runs.generate_interview_questions,
+        rediscovery.score_candidate,
         emails.send_email,
         sweep.tenant,
     ):
@@ -399,4 +400,79 @@ async def test_stuck_interview_questions_redelivered_and_failed_as_stuck_then_re
     assert retried.json()["interview_questions"]["status"] == "PENDING"
     assert enqueued == [
         ("scoring_runs.generate_interview_questions", (str(user.tenant_id), score_result_id))
+    ]
+
+
+async def test_stuck_rediscovery_score_redelivered_and_failed_as_stuck_then_retryable(
+    client: AsyncClient,
+    objects: dict[str, bytes],
+    enqueued: list[tuple[str, tuple[str, ...]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_rediscovery import RecordingEmbedder, _insert_candidate_cv, _unit_vector
+
+    user = make_user()
+    job_id = make_confirmed_job(user, objects)
+    monkeypatch.setattr(
+        rediscovery, "embedder_from_env", lambda m, **_: RecordingEmbedder(_unit_vector(0.0))
+    )
+    cand_id, _ = _insert_candidate_cv(
+        user, full_name="Stuck Candidate", vector=_unit_vector(0.0), objects=objects
+    )
+
+    resp = await client.post(
+        f"/api/jobs/{job_id}/rediscovery/score",
+        headers=user.headers,
+        json={"top_k": 5},
+    )
+    assert resp.status_code == 202
+    enqueued.clear()
+
+    with tenant_session(user.tenant_id) as session:
+        session.execute(
+            text(
+                "UPDATE rediscovery_scores"
+                " SET enqueued_at = enqueued_at - interval '11 minutes', attempts = 1"
+            )
+        )
+
+    # Row held locked by a running worker is skipped.
+    with tenant_session(user.tenant_id) as worker:
+        worker.execute(text("SELECT 1 FROM rediscovery_scores FOR UPDATE"))
+        sweep_tenant(user)
+    assert enqueued == []
+
+    # Unlocked stuck row is enqueued again exactly once.
+    sweep_tenant(user)
+    sweep_tenant(user)
+    assert enqueued == [
+        ("rediscovery.score_candidate", (str(user.tenant_id), job_id, str(cand_id)))
+    ]
+    enqueued.clear()
+
+    # Past MAX_ATTEMPTS -> FAILED with STUCK, manual retry allowed.
+    with tenant_session(user.tenant_id) as session:
+        session.execute(
+            text(
+                "UPDATE rediscovery_scores"
+                " SET enqueued_at = now() - interval '11 minutes', attempts = :attempts"
+            ),
+            {"attempts": sweep.MAX_ATTEMPTS},
+        )
+    sweep_tenant(user)
+    assert enqueued == []
+
+    [candidate] = (
+        await client.get(f"/api/jobs/{job_id}/rediscovery", headers=user.headers)
+    ).json()["candidates"]
+    assert (candidate["score"]["status"], candidate["score"]["error_code"]) == ("FAILED", "STUCK")
+
+    retried = await client.post(
+        f"/api/jobs/{job_id}/rediscovery/scores/{cand_id}/retry",
+        headers=user.headers,
+    )
+    assert retried.status_code == 202
+    assert retried.json()["status"] == "PENDING"
+    assert enqueued == [
+        ("rediscovery.score_candidate", (str(user.tenant_id), job_id, str(cand_id)))
     ]
