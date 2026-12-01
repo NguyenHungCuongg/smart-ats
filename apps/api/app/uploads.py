@@ -133,7 +133,7 @@ async def _create_batch(
             rejected,
         )
     planned: dict[usage.FeatureName, int] = {"CV_PARSE": len(files)}
-    if job_id is None and rediscovery.configured_embedding_model() is not None:
+    if rediscovery.configured_embedding_model() is not None:
         planned["EMBEDDING"] = len(files)
     await usage.check_budget(auth.db, planned)
 
@@ -182,6 +182,16 @@ async def _create_batch(
             actor_user_id=auth.user_id,
             action="job.cvs_uploaded",
             entity_id=job_id,
+            after={"upload_batch_id": str(batch_id), "file_count": len(files)},
+            ip=auth.ip,
+        )
+    else:
+        await audit.arecord(
+            auth.db,
+            actor_type="USER",
+            actor_user_id=auth.user_id,
+            action="talent_pool.cvs_uploaded",
+            entity_id=batch_id,
             after={"upload_batch_id": str(batch_id), "file_count": len(files)},
             ip=auth.ip,
         )
@@ -245,7 +255,7 @@ async def _retry_upload_item(
     if item.status != "FAILED" or item.error_code not in ai.RETRYABLE_ERRORS:
         raise HTTPException(status.HTTP_409_CONFLICT, "The upload item cannot be retried")
     retry_planned: dict[usage.FeatureName, int] = {"CV_PARSE": 1}
-    if job_id is None and rediscovery.configured_embedding_model() is not None:
+    if rediscovery.configured_embedding_model() is not None:
         retry_planned["EMBEDDING"] = 1
     await usage.check_budget(auth.db, retry_planned)
     updated = (
@@ -273,6 +283,22 @@ async def _retry_upload_item(
             actor_user_id=auth.user_id,
             action="job.cv_parse_retried",
             entity_id=job_id,
+            before={"status": item.status, "error_code": item.error_code},
+            after={
+                "upload_batch_id": str(item.batch_id),
+                "item_id": str(item_id),
+                "status": "PENDING",
+                "error_code": None,
+            },
+            ip=auth.ip,
+        )
+    else:
+        await audit.arecord(
+            auth.db,
+            actor_type="USER",
+            actor_user_id=auth.user_id,
+            action="talent_pool.cv_parse_retried",
+            entity_id=item.batch_id,
             before={"status": item.status, "error_code": item.error_code},
             after={
                 "upload_batch_id": str(item.batch_id),
@@ -338,10 +364,15 @@ async def list_applications(
         text(
             "SELECT a.id, a.candidate_id, c.full_name, c.email, a.stage, a.rejected_reason,"
             "  a.version, a.source, d.file_name, a.updated_at,"
-            "  (SELECT s.total_score FROM score_results s"
-            "    JOIN scoring_runs r ON r.id = s.scoring_run_id"
-            "    WHERE s.application_id = a.id AND s.status = 'SCORED'"
-            "    ORDER BY r.created_at DESC, r.id DESC LIMIT 1) AS total_score"
+            "  COALESCE("
+            "    (SELECT s.total_score FROM score_results s"
+            "      JOIN scoring_runs r ON r.id = s.scoring_run_id"
+            "      WHERE s.application_id = a.id AND s.status = 'SCORED'"
+            "      ORDER BY r.created_at DESC, r.id DESC LIMIT 1),"
+            "    (SELECT rs.total_score FROM rediscovery_scores rs"
+            "      WHERE rs.job_id = a.job_id AND rs.candidate_id = a.candidate_id"
+            "        AND rs.status = 'SCORED')"
+            "  ) AS total_score"
             " FROM applications a JOIN candidates c ON c.id = a.candidate_id"
             "  JOIN cv_documents d ON d.id = a.cv_document_id"
             " WHERE a.job_id = :job_id ORDER BY a.created_at DESC"
@@ -391,9 +422,6 @@ def parse_cv(tenant_id: uuid.UUID, session: Session, item_id: str) -> None:
             finish_item(session, item, "FAILED", error=parsed)
             return
         blind = parsing.blind_profile(parsed.data)
-        embedding_literal: str | None = None
-        embedding_model: str | None = None
-        embedded_result = None
         try:
             embedded = rediscovery.embed_blind_profile(session, tenant_id, blind)
         except TaskPredicate:
@@ -404,6 +432,9 @@ def parse_cv(tenant_id: uuid.UUID, session: Session, item_id: str) -> None:
                     "transient error embedding CV upload item %s: %s", item.id, type(e).__name__
                 )
                 code = ai.retry_transient_error(e)
+                usage.record(
+                    session, item.created_by, "CV_PARSE", parsed.usage, "upload_batch_item", item.id
+                )
                 finish_item(
                     session,
                     item,
@@ -412,12 +443,16 @@ def parse_cv(tenant_id: uuid.UUID, session: Session, item_id: str) -> None:
                 )
                 return
             log.exception("embedding CV upload item %s failed", item.id)
+            usage.record(
+                session, item.created_by, "CV_PARSE", parsed.usage, "upload_batch_item", item.id
+            )
             finish_item(
                 session, item, "FAILED", error=("PARSE_FAILED", "the CV could not be parsed")
             )
             return
-        if embedded is not None:
-            embedding_literal, embedding_model, embedded_result = embedded
+        embedding_literal = embedded[0] if embedded is not None else None
+        embedding_model = embedded[1] if embedded is not None else None
+        embedded_result = embedded[2] if embedded is not None else None
         contact = parsed.data["contact"]
         email = (contact["email"] or "").strip()
         # ON CONFLICT: a parse running alongside with the same email finds this Candidate, and

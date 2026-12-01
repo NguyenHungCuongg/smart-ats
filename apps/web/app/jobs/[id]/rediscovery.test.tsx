@@ -164,6 +164,8 @@ test("renders full 3-axis scores, Must-have Coverage, Experience Timeline, Fit-G
     stale_score: true,
   };
   const viHtml = render("vi", { initialCandidates: [scoredCandidate] });
+  expect(viHtml).toContain('<details open=""');
+  expect(viHtml).toContain("Chi tiết điểm &amp; Fit-Gap Report");
   expect(viHtml).toContain("#1");
   expect(viHtml).toContain("CV đã thay đổi");
   expect(viHtml).toContain("86,65");
@@ -177,6 +179,7 @@ test("renders full 3-axis scores, Must-have Coverage, Experience Timeline, Fit-G
   expect(viHtml).toContain("Chưa nêu kinh nghiệm Kubernetes");
 
   const enHtml = render("en", { initialCandidates: [scoredCandidate] });
+  expect(enHtml).toContain("Score details &amp; Fit-Gap Report");
   expect(enHtml).toContain("CV changed");
   expect(enHtml).toContain("86.65");
   expect(enHtml).toContain("Python: python in the CV (exact)");

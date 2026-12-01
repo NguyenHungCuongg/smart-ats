@@ -23,6 +23,7 @@ from app.main import app
 from smart_ats_scoring import embedding, pricing
 from smart_ats_scoring.embedding import DIMENSIONS, EmbeddingResult
 from smart_ats_scoring.llm import LlmResult, Usage
+from smart_ats_scoring.scoring import PROMPT_VERSION, RUBRIC_VERSION
 from tests.test_jobs import CONFIRMATION, FakeLlm, UnusableLlm, User, make_user
 from tests.test_scoring_runs import (
     CV as SCORING_CV,
@@ -1343,3 +1344,316 @@ async def test_rediscovery_scoring_enforces_cross_tenant_rls_isolation(
             f"/api/jobs/{job_b}/rediscovery/scores/{cand_a}/retry", headers=other.headers
         )
     ).status_code == 404
+
+
+async def test_rediscovery_async_job_embedding_respects_concurrency_and_breaker(
+    client: AsyncClient,
+    recruiter: User,
+    objects: dict[str, bytes],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job_id = make_job(recruiter, objects, confirmed=True)
+    embedder = RecordingEmbedder(_unit_vector(0.0))
+    monkeypatch.setattr(rediscovery, "embedder_from_env", lambda m, **_: embedder)
+    await _redis().delete(*ai.breaker_keys())
+
+    # Concurrency limit = 0 -> async job embedding returns 503 without calling Embedder.
+    set_tenant_limits(recruiter.tenant_id, max_concurrency=0)
+    assert (
+        await client.get(f"/api/jobs/{job_id}/rediscovery", headers=recruiter.headers)
+    ).status_code == 503
+    assert embedder.calls == []
+    set_tenant_limits(recruiter.tenant_id, max_concurrency=2)
+
+    # Repeated transient errors open the provider circuit breaker and return 503.
+    class _TransientEmbedder:
+        model = EMBEDDING_MODEL
+
+        def embed(self, texts: list[str]) -> EmbeddingResult:
+            _ = texts
+            raise TimeoutError("embedding timeout")
+
+    monkeypatch.setattr(rediscovery, "embedder_from_env", lambda m, **_: _TransientEmbedder())
+    for _ in range(ai.BREAKER_FAILURE_THRESHOLD):
+        assert (
+            await client.get(f"/api/jobs/{job_id}/rediscovery", headers=recruiter.headers)
+        ).status_code == 503
+
+    assert (await client.get("/api/ai/status", headers=recruiter.headers)).json() == {
+        "degraded": True
+    }
+    monkeypatch.setattr(rediscovery, "embedder_from_env", lambda m, **_: embedder)
+    assert (
+        await client.get(f"/api/jobs/{job_id}/rediscovery", headers=recruiter.headers)
+    ).status_code == 503
+    assert embedder.calls == []
+
+    await _redis().delete(*ai.breaker_keys())
+    ok = await client.get(f"/api/jobs/{job_id}/rediscovery", headers=recruiter.headers)
+    assert ok.status_code == 200
+    assert len(embedder.calls) == 1
+
+
+async def test_embedding_budget_checks_and_audit_logs_across_uploads_apply_and_scoring(
+    client: AsyncClient,
+    recruiter: User,
+    objects: dict[str, bytes],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _redis().flushdb()
+    enqueued_uploads: list[tuple[str, ...]] = []
+    enqueued_apply: list[tuple[str, ...]] = []
+    monkeypatch.setattr(uploads.parse_cv, "delay", lambda *args: enqueued_uploads.append(args))
+    monkeypatch.setattr(apply.parse_cv, "delay", lambda *args: enqueued_apply.append(args))
+    monkeypatch.setattr(emails.send_email, "delay", lambda *args: None)
+
+    job_id = make_job(recruiter, objects, confirmed=True)
+    slug = f"apply-budget-{uuid.uuid4().hex[:8]}"
+    query(
+        recruiter,
+        "UPDATE jobs SET status = 'PUBLISHED', public_apply_enabled = true,"
+        "  public_slug = :slug WHERE id = :id RETURNING id",
+        slug=slug,
+        id=job_id,
+    )
+
+    # Seed 30-day average: CV_PARSE = $0.0000, EMBEDDING = $0.0500 so budget = $0.04 fails only
+    # when EMBEDDING is included in pre-enqueue check.
+    with tenant_session(recruiter.tenant_id) as session:
+        session.execute(
+            text(
+                "INSERT INTO ai_usage_entries (tenant_id, user_id, feature, model,"
+                "  input_tokens, output_tokens, cached_tokens, cost_usd, ref_type, ref_id)"
+                " VALUES (:tid, :uid, 'CV_PARSE', 'test-model', 0, 0, 0, 0, 'seed', :rid),"
+                "  (:tid, :uid, 'EMBEDDING', :emodel, 0, 0, 0, 0.05, 'seed', :rid)"
+            ),
+            {
+                "tid": recruiter.tenant_id,
+                "uid": recruiter.id,
+                "emodel": EMBEDDING_MODEL,
+                "rid": uuid.uuid4(),
+            },
+        )
+    set_tenant_limits(recruiter.tenant_id, budget_usd=Decimal("0.04"))
+
+    assert (
+        await client.post(
+            f"/api/jobs/{job_id}/uploads",
+            headers=recruiter.headers,
+            files=[("files", ("job-cv.docx", CV))],
+            data={"consent_confirmed": "true"},
+        )
+    ).status_code == 402
+    assert (
+        await client.post(
+            f"/api/apply/{slug}",
+            data={"full_name": "Public User", "email": "pub@example.com", "consent": "true"},
+            files={"file": ("pub.docx", CV)},
+        )
+    ).status_code == 402
+
+    set_tenant_limits(recruiter.tenant_id, budget_usd=Decimal("10.00"))
+    tp_resp = await client.post(
+        "/api/talent-pool/uploads",
+        headers=recruiter.headers,
+        files=[("files", ("pool-audit.docx", CV))],
+        data={"consent_confirmed": "true"},
+    )
+    assert tp_resp.status_code == 202
+    batch_id = tp_resp.json()["batch_id"]
+    [item_id] = tp_resp.json()["item_ids"]
+
+    # If embedding fails deterministically after CV_PARSE, CV_PARSE usage is still recorded.
+    class _BrokenEmbedder:
+        model = EMBEDDING_MODEL
+
+        def embed(self, texts: list[str]) -> EmbeddingResult:
+            _ = texts
+            raise RuntimeError("embedding failure")
+
+    monkeypatch.setattr(uploads, "llm_from_env", lambda m, **_: FakeLlm(PROFILE))
+    monkeypatch.setattr(rediscovery, "embedder_from_env", lambda m, **_: _BrokenEmbedder())
+    uploads.parse_cv.apply(args=enqueued_uploads.pop(0)).get()
+    assert query(
+        recruiter,
+        "SELECT count(*) AS n FROM ai_usage_entries"
+        " WHERE feature = 'CV_PARSE' AND ref_type = 'upload_batch_item' AND ref_id = :iid",
+        iid=item_id,
+    ) == [{"n": 1}]
+
+    # Mark retryable and retry Talent Pool item -> records talent_pool.cv_parse_retried audit row.
+    query(
+        recruiter,
+        "UPDATE upload_batch_items SET status = 'FAILED', error_code = 'LLM_UNAVAILABLE'"
+        " WHERE id = :id RETURNING id",
+        id=item_id,
+    )
+    assert (
+        await client.post(
+            f"/api/talent-pool/uploads/items/{item_id}/retry", headers=recruiter.headers
+        )
+    ).status_code == 202
+    tp_actions = [
+        r["action"]
+        for r in query(
+            recruiter,
+            "SELECT action FROM audit_logs"
+            " WHERE entity_type = 'talent_pool' AND entity_id = :bid ORDER BY created_at, id",
+            bid=batch_id,
+        )
+    ]
+    assert tp_actions == ["talent_pool.cvs_uploaded", "talent_pool.cv_parse_retried"]
+
+
+async def test_rediscovery_score_candidate_ids_and_us21_carryover_for_recruiter_and_reviewer(
+    client: AsyncClient,
+    recruiter: User,
+    objects: dict[str, bytes],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    enqueued: list[tuple[str, ...]] = []
+    monkeypatch.setattr(rediscovery.score_candidate, "delay", lambda *args: enqueued.append(args))
+    monkeypatch.setattr(
+        rediscovery, "embedder_from_env", lambda m, **_: RecordingEmbedder(_unit_vector(0.0))
+    )
+    monkeypatch.setattr(rediscovery, "llm_from_env", lambda model, **_: FakeLlm(SCORED, MODEL))
+
+    reviewer = make_user("REVIEWER", tenant_id=recruiter.tenant_id)
+    job_id = make_job(recruiter, objects, confirmed=True)
+    assert (
+        await client.put(
+            f"/api/jobs/{job_id}/reviewers",
+            headers=recruiter.headers,
+            json={"user_ids": [str(reviewer.id)]},
+        )
+    ).status_code == 200
+
+    # Pre-existing UPLOAD Application already scored in an earlier COMPLETED Scoring Run.
+    c_existing, cv_existing = _insert_candidate_cv(
+        recruiter, full_name="Existing Applicant", email="exist@example.com", objects=objects
+    )
+    existing_app_id = query(
+        recruiter,
+        "INSERT INTO applications (tenant_id, job_id, candidate_id, cv_document_id, source, stage)"
+        " VALUES (:tid, :jid, :cid, :cv, 'UPLOAD', 'APPLIED') RETURNING id",
+        tid=recruiter.tenant_id,
+        jid=job_id,
+        cid=c_existing,
+        cv=cv_existing,
+    )[0]["id"]
+    job_row = query(
+        recruiter,
+        "SELECT title, level, criteria, weight_technical, weight_soft_skills, weight_experience"
+        " FROM jobs WHERE id = :id",
+        id=job_id,
+    )[0]
+    run_id = query(
+        recruiter,
+        "INSERT INTO scoring_runs (tenant_id, job_id, trigger_mode, weights, criteria_snapshot,"
+        "  model, embedding_model, prompt_version, rubric_version, status, created_by,"
+        "  completed_at)"
+        " VALUES (:tid, :jid, 'MANUAL', CAST(:w AS jsonb), CAST(:c AS jsonb), :m, :em,"
+        "  :pv, :rv, 'COMPLETED', :uid, now()) RETURNING id",
+        tid=recruiter.tenant_id,
+        jid=job_id,
+        w=json.dumps(
+            {
+                "technical": float(job_row["weight_technical"]),
+                "soft_skills": float(job_row["weight_soft_skills"]),
+                "experience": float(job_row["weight_experience"]),
+            }
+        ),
+        c=json.dumps({**job_row["criteria"], "title": job_row["title"], "level": job_row["level"]}),
+        m=MODEL,
+        em=EMBEDDING_MODEL,
+        pv=PROMPT_VERSION,
+        rv=RUBRIC_VERSION,
+        uid=recruiter.id,
+    )[0]["id"]
+    query(
+        recruiter,
+        "INSERT INTO score_results (tenant_id, scoring_run_id, application_id, cv_document_id,"
+        "  status, total_score, attempts, enqueued_at)"
+        " VALUES (:tid, :rid, :aid, :cv, 'SCORED', 70.0, 1, now()) RETURNING id",
+        tid=recruiter.tenant_id,
+        rid=run_id,
+        aid=existing_app_id,
+        cv=cv_existing,
+    )
+
+    # Talent Pool candidates: score only c_second via explicit candidate_ids list.
+    c_first, _ = _insert_candidate_cv(
+        recruiter, full_name="First Sim", vector=_unit_vector(0.0), objects=objects
+    )
+    c_second, _ = _insert_candidate_cv(
+        recruiter, full_name="Chosen Target", vector=_unit_vector(0.3), objects=objects
+    )
+    # Invalid/missing candidate_id -> 404.
+    assert (
+        await client.post(
+            f"/api/jobs/{job_id}/rediscovery/score",
+            headers=recruiter.headers,
+            json={"candidate_ids": [str(uuid.uuid4())]},
+        )
+    ).status_code == 404
+    # Empty candidate_ids -> 422.
+    assert (
+        await client.post(
+            f"/api/jobs/{job_id}/rediscovery/score",
+            headers=recruiter.headers,
+            json={"candidate_ids": []},
+        )
+    ).status_code == 422
+
+    score_resp = await client.post(
+        f"/api/jobs/{job_id}/rediscovery/score",
+        headers=recruiter.headers,
+        json={"candidate_ids": [str(c_second)]},
+    )
+    assert score_resp.status_code == 202
+    assert score_resp.json()["candidate_ids"] == [str(c_second)]
+    assert len(enqueued) == 1
+    rediscovery.score_candidate.apply(args=enqueued.pop(0)).get()
+
+    # Audit Log recorded SYSTEM rediscovery_score.scored on the rediscovery_scores row.
+    score_audit = query(
+        recruiter,
+        "SELECT actor_type, action, after FROM audit_logs"
+        " WHERE entity_type = 'rediscovery_score' ORDER BY created_at DESC LIMIT 1",
+    )
+    assert len(score_audit) == 1
+    assert score_audit[0]["actor_type"] == "SYSTEM"
+    assert score_audit[0]["action"] == "rediscovery_score.scored"
+    assert score_audit[0]["after"]["status"] == "SCORED"
+
+    # US 21: Adding c_second (SCORED) to Job carries score & Fit-Gap Report onto the Job's
+    # Scoring Run and Kanban Applications without spending any additional AI usage.
+    usage_before_add = query(recruiter, "SELECT count(*) AS n FROM ai_usage_entries")[0]["n"]
+    added = await client.post(
+        f"/api/jobs/{job_id}/rediscovery/applications",
+        headers=recruiter.headers,
+        json={"candidate_ids": [str(c_second)]},
+    )
+    assert added.status_code == 201
+    new_app_id = added.json()["created"][0]["application_id"]
+    assert (
+        query(recruiter, "SELECT count(*) AS n FROM ai_usage_entries")[0]["n"] == usage_before_add
+    )
+
+    # Both Recruiter and assigned Reviewer immediately see total_score on /applications and
+    # full Fit-Gap Report on /scoring-runs/latest alongside existing scored applications.
+    for hdrs in (recruiter.headers, reviewer.headers):
+        apps = (await client.get(f"/api/jobs/{job_id}/applications", headers=hdrs)).json()
+        by_app = {a["id"]: a for a in apps}
+        assert by_app[new_app_id]["source"] == "REDISCOVERY"
+        assert by_app[new_app_id]["stage"] == "SCREENING"
+        assert by_app[new_app_id]["total_score"] is not None
+
+        latest = (await client.get(f"/api/jobs/{job_id}/scoring-runs/latest", headers=hdrs)).json()
+        assert latest["id"] == str(run_id)
+        results_by_app = {r["application_id"]: r for r in latest["results"]}
+        assert str(existing_app_id) in results_by_app
+        assert results_by_app[new_app_id]["status"] == "SCORED"
+        assert results_by_app[new_app_id]["fit_gap_report"]["strengths"]
+        assert results_by_app[new_app_id]["total_score"] == by_app[new_app_id]["total_score"]
+    _ = c_first

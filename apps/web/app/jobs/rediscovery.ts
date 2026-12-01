@@ -102,20 +102,29 @@ export function isRediscoveryResultForJob(data: unknown, jobId: string): boolean
   );
 }
 
+function mapStatusError(
+  t: Translator<"rediscovery">,
+  table: Record<number, string>,
+  fallback: string,
+  status: number,
+): string {
+  return t((table[status] ?? fallback) as Parameters<Translator<"rediscovery">>[0]);
+}
+
 export function rediscoveryLoadError(t: Translator<"rediscovery">, status: number): string {
-  return t(LOAD_ERRORS[status] ?? "loadFailed");
+  return mapStatusError(t, LOAD_ERRORS, "loadFailed", status);
 }
 
 export function rediscoveryAddError(t: Translator<"rediscovery">, status: number): string {
-  return t(ADD_ERRORS[status] ?? "addFailed");
+  return mapStatusError(t, ADD_ERRORS, "addFailed", status);
 }
 
 export function rediscoveryScoreError(t: Translator<"rediscovery">, status: number): string {
-  return t(SCORE_ERRORS[status] ?? "scoreStartFailed");
+  return mapStatusError(t, SCORE_ERRORS, "scoreStartFailed", status);
 }
 
 export function rediscoveryRetryError(t: Translator<"rediscovery">, status: number): string {
-  return t(RETRY_ERRORS[status] ?? "retryFailed");
+  return mapStatusError(t, RETRY_ERRORS, "retryFailed", status);
 }
 
 export function toggleSelection(selected: ReadonlySet<string>, candidateId: string): Set<string> {

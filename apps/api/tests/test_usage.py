@@ -252,11 +252,19 @@ async def test_budget_check_allows_exact_match_and_estimates_from_30_day_history
     prev_month_sql = (
         "(date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') - interval '1 second'"
     )
+    # Historical CV_PARSE & EMBEDDING inside last 30d & in previous UTC month.
     insert_usage_entry(
         recruiter.tenant_id,
         recruiter.id,
         "CV_PARSE",
         Decimal("9.50"),
+        created_at_sql=prev_month_sql,
+    )
+    insert_usage_entry(
+        recruiter.tenant_id,
+        recruiter.id,
+        "EMBEDDING",
+        Decimal("0.50"),
         created_at_sql=prev_month_sql,
     )
     # Historical JOB_PARSE inside last 30d & in previous UTC month: avg = ($1 + $3) / 2 = $2.00.
@@ -300,10 +308,11 @@ async def test_budget_check_allows_exact_match_and_estimates_from_30_day_history
     assert allowed.status_code == 202
     assert len(enqueued["jobs.parse"]) == 1
 
-    # Also verify CV_PARSE multi-call multiplication: avg CV_PARSE = $9.50 -> 2 CVs = $19.00.
-    # Current spent $5.00 + 2 * $9.50 = $24.00.
+    # Also verify CV_PARSE + EMBEDDING multi-call multiplication:
+    # avg CV_PARSE = $9.50, avg EMBEDDING = $0.50 -> 2 CVs = $20.00.
+    # Current spent $5.00 + $20.00 = $25.00.
     job_id = make_job(recruiter, objects, confirmed=True)
-    set_tenant_limits(recruiter.tenant_id, budget_usd=Decimal("23.99"))
+    set_tenant_limits(recruiter.tenant_id, budget_usd=Decimal("24.99"))
     refused_batch = await client.post(
         f"/api/jobs/{job_id}/uploads",
         headers=recruiter.headers,
@@ -312,7 +321,7 @@ async def test_budget_check_allows_exact_match_and_estimates_from_30_day_history
     )
     assert refused_batch.status_code == 402
 
-    set_tenant_limits(recruiter.tenant_id, budget_usd=Decimal("24.00"))
+    set_tenant_limits(recruiter.tenant_id, budget_usd=Decimal("25.00"))
     allowed_batch = await client.post(
         f"/api/jobs/{job_id}/uploads",
         headers=recruiter.headers,

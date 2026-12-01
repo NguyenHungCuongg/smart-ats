@@ -60,8 +60,12 @@ services:
       JWT_SECRET: ${JWT_SECRET:?set in .env}
       # Frozen into each Scoring Run, whose tasks then call the run's model (SAD §5.2).
       LLM_REASONING_MODEL: ${LLM_REASONING_MODEL:?set in .env}
-      # Frozen the same way, for Must-have Coverage's semantic matching (SAD §5.2).
+      # Frozen into Scoring Runs and used for Job criteria embeddings (SAD §5.2, §5.5).
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:?set in .env}
+      # Used when Job criteria embeddings are generated on demand (FR-A1.6).
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       # The origin of the links in Member invitation emails (FR-C1.2).
       WEB_BASE_URL: ${WEB_BASE_URL:?set in .env}
       # Facebook Page connection (FR-A3.5, SAD §5.6); optional until configured in .env.
@@ -96,6 +100,8 @@ services:
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       LLM_EXTRACTION_MODEL: ${LLM_EXTRACTION_MODEL:?set in .env}
+      # Embeds parsed CV Blind Profiles for Talent Rediscovery (FR-A1.6).
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:?set in .env}
     command:
       ["watchfiles", "--filter", "python", "celery -A app.worker worker -Q llm -n llm@%h -E -c 2"]
 

@@ -420,9 +420,17 @@ export function Rediscovery({
                         {score?.status === "SCORED" &&
                           score.rubric_grades &&
                           score.fit_gap_report && (
-                            <div className="flex flex-col gap-4 border-t border-hairline-cloud pt-4">
-                              <ScoreBreakdown score={score} />
-                            </div>
+                            <details
+                              open
+                              className="flex flex-col gap-4 border-t border-hairline-cloud pt-4"
+                            >
+                              <summary className="cursor-pointer text-sm font-medium text-ink-deep select-none">
+                                {t("scoreDetailsToggle")}
+                              </summary>
+                              <div className="mt-4 flex flex-col gap-4">
+                                <ScoreBreakdown score={score} />
+                              </div>
+                            </details>
                           )}
                       </li>
                     );

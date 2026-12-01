@@ -5,8 +5,8 @@ from __future__ import annotations
 import logging
 import os
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import cache
@@ -290,6 +290,37 @@ def llm_slot(
             release(keys=[key], args=[token])
         except Exception:
             # Lease TTL guarantees an unreachable Redis during release will not hold the slot.
+            log.warning(
+                "failed to release LLM slot %s for tenant %s", token, tenant_id, exc_info=True
+            )
+
+
+@asynccontextmanager
+async def async_llm_slot(
+    db: AsyncSession,
+    tenant_id: UUID,
+    client: Any,
+    *,
+    lease_seconds: float = LLM_SLOT_LEASE_SECONDS,
+) -> AsyncIterator[None]:
+    """Async counterpart to `llm_slot` for API routes; returns 503 if all slots are busy."""
+    limit = await db.scalar(text("SELECT max_llm_concurrency FROM tenants"))
+    max_concurrency = 0 if limit is None else int(limit)
+    key = llm_slot_key(tenant_id)
+    token = str(uuid.uuid4())
+    acquired = await client.eval(
+        _ACQUIRE_SLOT_LUA, 1, key, str(max_concurrency), str(lease_seconds), token
+    )
+    if not bool(int(acquired)):
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "The AI service is temporarily unavailable"
+        )
+    try:
+        yield
+    finally:
+        try:
+            await client.eval(_RELEASE_SLOT_LUA, 1, key, token)
+        except Exception:
             log.warning(
                 "failed to release LLM slot %s for tenant %s", token, tenant_id, exc_info=True
             )

@@ -537,7 +537,8 @@
     "scoreUnavailable": "Model AI chưa có trong bảng giá hoặc chưa cấu hình ngưỡng tương đồng.",
     "scoreStartFailed": "Không thể khởi chạy chấm điểm Top K. Vui lòng thử lại.",
     "retryConflict": "Mục này hiện không thể chấm lại.",
-    "retryFailed": "Không thể chạy lại chấm điểm cho ứng viên này."
+    "retryFailed": "Không thể chạy lại chấm điểm cho ứng viên này.",
+    "scoreDetailsToggle": "Chi tiết điểm & Fit-Gap Report"
   },
   "apply": {
     "budgetExceeded": "Vị trí này tạm ngưng tiếp nhận hồ sơ do đã hết hạn mức xử lý AI. Vui lòng thử lại sau.",
