@@ -16,13 +16,13 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 
-from app import apply, audit, emails, events, rediscovery, storage, uploads
+from app import ai, apply, audit, emails, events, rediscovery, storage, uploads
 from app.auth import _redis
 from app.db import tenant_session
 from app.main import app
 from smart_ats_scoring import embedding, pricing
 from smart_ats_scoring.embedding import DIMENSIONS, EmbeddingResult
-from smart_ats_scoring.llm import Usage
+from smart_ats_scoring.llm import LlmResult, Usage
 from tests.test_jobs import CONFIRMATION, FakeLlm, UnusableLlm, User, make_user
 from tests.test_scoring_runs import (
     CV as SCORING_CV,
@@ -872,14 +872,12 @@ class _SequentialLlm:
         self.model = model
         self.calls = 0
 
-    def structured(
-        self, system: str, user: str, schema: dict[str, Any]
-    ) -> tuple[dict[str, Any], Usage]:
+    def structured(self, *args: Any, **kwargs: Any) -> LlmResult:
         self.calls += 1
         item = self.responses.pop(0) if self.responses else SCORED
         if isinstance(item, Exception):
             raise item
-        return item, Usage(self.model, 120, 40, 0)
+        return LlmResult(item, Usage(self.model, 120, 40, 0))
 
 
 async def test_rediscovery_top_k_scoring_reranks_sse_stale_and_invariants(
@@ -1187,12 +1185,15 @@ async def test_rediscovery_score_error_isolation_and_manual_retry(
     assert len(enqueued) == 4
 
     # 1. Transient error (retries exhausted in direct call) -> FAILED with LLM_UNAVAILABLE.
+    await _redis().delete(*ai.breaker_keys())
+
     class _TransientLlm:
-        def structured(self, *_a: Any) -> Any:
+        def structured(self, *_a: Any, **_kw: Any) -> Any:
             raise TimeoutError("provider timeout")
 
     monkeypatch.setattr(rediscovery, "llm_from_env", lambda model, **_: _TransientLlm())
     rediscovery.score_candidate.apply(args=enqueued[0]).get()
+    await _redis().delete(*ai.breaker_keys())
 
     # 2. Deterministic UnusableResponse -> FAILED with SCORING_FAILED, still billed.
     monkeypatch.setattr(rediscovery, "llm_from_env", lambda model, **_: UnusableLlm({}, MODEL))
