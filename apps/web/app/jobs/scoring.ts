@@ -49,15 +49,8 @@ export type InterviewQuestionSet = {
   questions: InterviewQuestion[] | null;
 };
 
-export type ScoreResult = {
-  application_id: string;
-  full_name: string | null;
-  stage: Stage;
-  version: number;
-  status: "PENDING" | "SCORED" | "FAILED";
-  /** The CV scored, and the Application's CV now. */
-  cv_document_id: string;
-  current_cv_document_id: string;
+/** Shared 3-axis scoring outputs carried by both ScoreResult and RediscoveryScore (FR-A1.3, FR-A1.6). */
+export type ScoreDetails = {
   technical_score: number | null;
   soft_skills_score: number | null;
   experience_score: number | null;
@@ -75,6 +68,17 @@ export type ScoreResult = {
   } | null;
   rubric_grades: Record<Axis, Claim & { grade: number }> | null;
   fit_gap_report: Record<"strengths" | "gaps" | "recommendations", Claim[]> | null;
+};
+
+export type ScoreResult = ScoreDetails & {
+  application_id: string;
+  full_name: string | null;
+  stage: Stage;
+  version: number;
+  status: "PENDING" | "SCORED" | "FAILED";
+  /** The CV scored, and the Application's CV now. */
+  cv_document_id: string;
+  current_cv_document_id: string;
   anomalies: string[];
   error_code: string | null;
   interview_questions: InterviewQuestionSet | null;

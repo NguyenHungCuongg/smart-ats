@@ -431,3 +431,36 @@ test("formats interview question Audit Log actions in Vietnamese and English", (
     "System failed to generate interview questions (STUCK).",
   );
 });
+
+test("formats Rediscovery scoring Audit Log actions in Vietnamese and English", () => {
+  const startedUser = makeEntry("job.rediscovery_scoring_started", {
+    after: { top_k: 20, candidate_count: 12 },
+  });
+  expect(render(startedUser, "vi")).toBe(
+    "Nguyễn Văn An đã khởi chạy chấm điểm Rediscovery cho 12 ứng viên (Top 20).",
+  );
+  expect(render(startedUser, "en")).toBe(
+    "Nguyễn Văn An started Rediscovery scoring for 12 candidates (Top 20).",
+  );
+
+  const startedAgentSingle = makeEntry("job.rediscovery_scoring_started", {
+    actor_type: "AGENT",
+    actor: USER_ACTOR,
+    after: { top_k: 5, candidate_count: 1 },
+  });
+  expect(render(startedAgentSingle, "vi")).toBe(
+    "Agent (Nguyễn Văn An) đã khởi chạy chấm điểm Rediscovery cho 1 ứng viên (Top 5).",
+  );
+  expect(render(startedAgentSingle, "en")).toBe(
+    "Agent (Nguyễn Văn An) started Rediscovery scoring for 1 candidate (Top 5).",
+  );
+
+  const retried = makeEntry("job.rediscovery_score_retried", {
+    before: { status: "FAILED", error_code: "LLM_UNAVAILABLE" },
+    after: { candidate_id: "c-1", status: "PENDING", error_code: null },
+  });
+  expect(render(retried, "vi")).toBe(
+    "Nguyễn Văn An đã chạy lại chấm điểm Rediscovery cho một ứng viên.",
+  );
+  expect(render(retried, "en")).toBe("Nguyễn Văn An retried Rediscovery scoring for a candidate.");
+});

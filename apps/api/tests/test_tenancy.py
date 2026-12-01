@@ -203,6 +203,13 @@ TENANT_TABLES = {
         " VALUES (:interview_question_sets, :t, :score_results, 'PENDING', 'm', 'v1', 1,"
         " now(), :users)"
     ),
+    "rediscovery_scores": (
+        "INSERT INTO rediscovery_scores (id, tenant_id, job_id, candidate_id, cv_document_id,"
+        " status, weights, criteria_snapshot, model, embedding_model, prompt_version,"
+        " rubric_version, attempts, enqueued_at, created_by)"
+        " VALUES (:rediscovery_scores, :t, :jobs, :candidates, :cv_documents, 'PENDING',"
+        " '{}', '{}', 'm', 'e', 'p', 'r', 1, now(), :users)"
+    ),
     "ai_usage_entries": (
         "INSERT INTO ai_usage_entries (id, tenant_id, feature, model, input_tokens, output_tokens,"
         " cached_tokens, cost_usd) VALUES (:ai_usage_entries, :t, 'SCORING', 'm', 1, 1, 0, 0.01)"

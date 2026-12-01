@@ -131,7 +131,8 @@ Phần không cần nhãn (workstream Nền tảng, cùng retry, idempotency và
 **AI & Thực nghiệm**
 
 - ✅ Xếp hạng, lọc nhiều tiêu chí, chốt Shortlist và sinh câu hỏi phỏng vấn cá nhân hóa theo STAR (FR-A1.4, #144–#146).
-- Talent Rediscovery (FR-A1.6); trợ lý email soạn theo tone (FR-A2.1).
+- ✅ Talent Rediscovery (FR-A1.6, #147–#149): nhúng CV/Job với HNSW dưới Forced RLS, truy hồi Talent Pool, chấm điểm sâu 3 trục cho Top K (`rediscovery_scores`) kèm xếp hạng lại và chọn đưa vào Stage `SCREENING`.
+- Trợ lý email soạn theo tone (FR-A2.1).
 - Experiment 6 sơ bộ trên tập dev.
 - Viết các kịch bản của Experiment 3 cùng tập hành động chấp nhận được, và baseline workflow, **trước** khi code Agent.
 - PDF (FR-A1.5, P2).

@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from httpx import ASGITransport, AsyncClient, Response
 
-from app import jobs, scoring_runs, storage, uploads
+from app import jobs, rediscovery, scoring_runs, storage, uploads
 from app.main import app
 from smart_ats_scoring import pricing
 from tests.test_jobs import CONFIRMATION, User, make_user
@@ -33,6 +33,7 @@ def objects(monkeypatch: pytest.MonkeyPatch) -> dict[str, bytes]:
         uploads.parse_cv,
         scoring_runs.score_application,
         scoring_runs.generate_interview_questions,
+        rediscovery.score_candidate,
     ):
         monkeypatch.setattr(task, "delay", lambda *args: None)
     monkeypatch.setenv("LLM_REASONING_MODEL", MODEL)
@@ -350,6 +351,8 @@ MATRIX: list[tuple[str, dict[str, str], list[Probe] | str]] = [
         [
             call("POST", "/api/jobs/{job}/scoring-runs"),
             call("GET", "/api/jobs/{job}/rediscovery"),
+            call("POST", "/api/jobs/{job}/rediscovery/score", json={"top_k": 10}),
+            call("POST", f"/api/jobs/{{job}}/rediscovery/scores/{uuid.uuid4()}/retry"),
             call(
                 "POST",
                 "/api/jobs/{job}/rediscovery/applications",

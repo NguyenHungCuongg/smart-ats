@@ -262,6 +262,12 @@ WRITES: dict[str, tuple[str, str, dict[str, Any]]] = {
         "/rediscovery/applications",
         {"json": {"candidate_ids": [str(uuid.uuid4())]}},
     ),
+    "score rediscovery": ("POST", "/rediscovery/score", {"json": {"top_k": 5}}),
+    "retry rediscovery score": (
+        "POST",
+        f"/rediscovery/scores/{uuid.uuid4()}/retry",
+        {},
+    ),
 }
 
 

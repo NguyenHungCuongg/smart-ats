@@ -24,7 +24,9 @@ export type JobActivityAction =
   | "job.cvs_uploaded"
   | "job.cv_parse_retried"
   | "job.scoring_run_started"
-  | "job.interview_questions_requested";
+  | "job.interview_questions_requested"
+  | "job.rediscovery_scoring_started"
+  | "job.rediscovery_score_retried";
 
 export type ApplicationActivityAction =
   | "application.created"
@@ -184,6 +186,13 @@ export function formatActivity(
       const count = Number(entry.after?.application_count ?? 0);
       return t("job.interviewQuestionsRequested", { actor, count });
     }
+    case "job.rediscovery_scoring_started": {
+      const count = Number(entry.after?.candidate_count ?? 0);
+      const topK = Number(entry.after?.top_k ?? count);
+      return t("job.rediscoveryScoringStarted", { actor, count, topK });
+    }
+    case "job.rediscovery_score_retried":
+      return t("job.rediscoveryScoreRetried", { actor });
     case "application.created": {
       const sourceKey = String(entry.after?.source ?? "UPLOAD") as Source;
       const stageKey = String(entry.after?.stage ?? "APPLIED") as Stage;

@@ -10,20 +10,31 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from decimal import Decimal
+from typing import Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 
-from app import apply, emails, rediscovery, storage, uploads
+from app import ai, apply, audit, emails, events, rediscovery, storage, uploads
 from app.auth import _redis
 from app.db import tenant_session
 from app.main import app
-from smart_ats_scoring import pricing
+from smart_ats_scoring import embedding, pricing
 from smart_ats_scoring.embedding import DIMENSIONS, EmbeddingResult
-from smart_ats_scoring.llm import Usage
-from tests.test_jobs import CONFIRMATION, FakeLlm, User, make_user
-from tests.test_scoring_runs import EMBEDDING_MODEL, calibrate_embedding, make_job, query
+from smart_ats_scoring.llm import LlmResult, Usage
+from tests.test_jobs import CONFIRMATION, FakeLlm, UnusableLlm, User, make_user
+from tests.test_scoring_runs import (
+    CV as SCORING_CV,
+)
+from tests.test_scoring_runs import (
+    EMBEDDING_MODEL,
+    MODEL,
+    SCORED,
+    calibrate_embedding,
+    make_job,
+    query,
+)
 from tests.test_tenancy import owner_engine
 from tests.test_uploads import CV, PROFILE
 from tests.test_usage import set_tenant_limits
@@ -56,8 +67,12 @@ class RecordingEmbedder:
 def jwt_and_embedding(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("JWT_SECRET", "test-secret-at-least-32-bytes-long!")
     monkeypatch.setenv("LLM_EXTRACTION_MODEL", "test-model")
+    monkeypatch.setenv("LLM_REASONING_MODEL", MODEL)
     monkeypatch.setitem(
         pricing.PRICES, "test-model", pricing.Price(Decimal("1"), Decimal("0.5"), Decimal("2"))
+    )
+    monkeypatch.setitem(
+        pricing.PRICES, MODEL, pricing.Price(Decimal("2"), Decimal("0.2"), Decimal("10"))
     )
     calibrate_embedding(monkeypatch)
 
@@ -94,8 +109,13 @@ def _insert_candidate_cv(
     anonymized: bool = False,
     created_at_sql: str = "now()",
     candidate_id: uuid.UUID | None = None,
+    objects: dict[str, bytes] | None = None,
+    cv_bytes: bytes = SCORING_CV,
 ) -> tuple[uuid.UUID, uuid.UUID]:
     """Insert a Candidate (or reuse candidate_id) and one CV Document directly as ats_app."""
+    storage_key = f"t/{user.tenant_id}/cv/{uuid.uuid4()}.docx"
+    if objects is not None:
+        objects[storage_key] = cv_bytes
     with tenant_session(user.tenant_id) as session:
         if candidate_id is None:
             candidate_id = session.execute(
@@ -127,7 +147,7 @@ def _insert_candidate_cv(
             {
                 "tid": user.tenant_id,
                 "cid": candidate_id,
-                "key": f"t/{user.tenant_id}/cv/{uuid.uuid4()}.pdf",
+                "key": storage_key,
                 "fname": file_name,
                 "sha": uuid.uuid4().hex,
                 "status": parse_status,
@@ -842,3 +862,484 @@ def test_hnsw_rediscovery_benchmark_meets_nfr_perf_07_on_10000_cvs(
     timings_ms.sort()
     p95_ms = timings_ms[int(len(timings_ms) * 0.95) - 1]
     assert p95_ms <= 500.0, f"Rediscovery P95 {p95_ms:.1f} ms exceeded 500 ms ({timings_ms})"
+
+
+class _SequentialLlm:
+    """Fake LLM returning a sequence of replies or raising exceptions per call."""
+
+    def __init__(self, responses: list[dict[str, Any] | Exception], model: str = MODEL) -> None:
+        self.responses = list(responses)
+        self.model = model
+        self.calls = 0
+
+    def structured(self, *args: Any, **kwargs: Any) -> LlmResult:
+        self.calls += 1
+        item = self.responses.pop(0) if self.responses else SCORED
+        if isinstance(item, Exception):
+            raise item
+        return LlmResult(item, Usage(self.model, 120, 40, 0))
+
+
+async def test_rediscovery_top_k_scoring_reranks_sse_stale_and_invariants(
+    client: AsyncClient,
+    recruiter: User,
+    objects: dict[str, bytes],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    enqueued: list[tuple[str, ...]] = []
+    monkeypatch.setattr(rediscovery.score_candidate, "delay", lambda *args: enqueued.append(args))
+    embedder = RecordingEmbedder(_unit_vector(0.0))
+    monkeypatch.setattr(rediscovery, "embedder_from_env", lambda m, **_: embedder)
+
+    job_id = make_job(recruiter, objects, confirmed=True)
+    # 3 eligible candidates ordered by vector similarity: c1 (1.0) > c2 (cos 0.2) > c3 (cos 0.4).
+    c1, cv1 = _insert_candidate_cv(
+        recruiter,
+        full_name="Nguyễn Cao Tương Đồng",
+        email="c1@example.com",
+        vector=_unit_vector(0.0),
+        objects=objects,
+    )
+    c2, _cv2 = _insert_candidate_cv(
+        recruiter,
+        full_name="Trần Điểm Cao Nhất",
+        email="c2@example.com",
+        vector=_unit_vector(0.2),
+        objects=objects,
+    )
+    c3, _cv3 = _insert_candidate_cv(
+        recruiter,
+        full_name="Lê Chưa Chấm",
+        email="c3@example.com",
+        vector=_unit_vector(0.4),
+        objects=objects,
+    )
+
+    # Start scoring for Top 2 (c1 and c2); c3 stays unscored.
+    resp = await client.post(
+        f"/api/jobs/{job_id}/rediscovery/score",
+        headers=recruiter.headers,
+        json={"top_k": 2},
+    )
+    assert resp.status_code == 202
+    assert resp.json() == {"job_id": job_id, "candidate_ids": [str(c1), str(c2)]}
+    assert enqueued == [
+        (str(recruiter.tenant_id), job_id, str(c1)),
+        (str(recruiter.tenant_id), job_id, str(c2)),
+    ]
+
+    # While PENDING, a second scoring request is rejected with 409 and GET shows scoring_running.
+    during = await client.get(f"/api/jobs/{job_id}/rediscovery", headers=recruiter.headers)
+    assert during.status_code == 200
+    assert during.json()["scoring_running"] is True
+    assert [c["score"]["status"] if c["score"] else None for c in during.json()["candidates"]] == [
+        "PENDING",
+        "PENDING",
+        None,
+    ]
+    conflict = await client.post(
+        f"/api/jobs/{job_id}/rediscovery/score",
+        headers=recruiter.headers,
+        json={"top_k": 2},
+    )
+    assert conflict.status_code == 409
+
+    # Subscribe to SSE events before running the worker tasks.
+    published: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        events,
+        "publish",
+        lambda session, user_id, event_type, data: published.append((event_type, dict(data))),
+    )
+
+    low_scored = {
+        **SCORED,
+        "technical": {**SCORED["technical"], "grade": 2},
+        "soft_skills": {**SCORED["soft_skills"], "grade": 2},
+        "experience": {**SCORED["experience"], "grade": 2},
+    }
+    high_scored = {
+        **SCORED,
+        "technical": {**SCORED["technical"], "grade": 5},
+        "soft_skills": {**SCORED["soft_skills"], "grade": 5},
+        "experience": {**SCORED["experience"], "grade": 5},
+    }
+    llm = _SequentialLlm([low_scored, high_scored])
+    monkeypatch.setattr(rediscovery, "llm_from_env", lambda model, **_: llm)
+
+    # Run both worker tasks; redelivering the first is idempotent.
+    first_args, second_args = enqueued[0], enqueued[1]
+    rediscovery.score_candidate.apply(args=first_args).get()
+    rediscovery.score_candidate.apply(args=first_args).get()  # idempotent redelivery
+    rediscovery.score_candidate.apply(args=second_args).get()
+    assert llm.calls == 2
+
+    assert published == [
+        (
+            "rediscovery.result",
+            {"job_id": job_id, "candidate_id": str(c1), "status": "SCORED"},
+        ),
+        (
+            "rediscovery.result",
+            {"job_id": job_id, "candidate_id": str(c2), "status": "SCORED"},
+        ),
+    ]
+
+    # GET /rediscovery re-ranks SCORED first by total_score DESC (c2 > c1), then unscored (c3).
+    after = (await client.get(f"/api/jobs/{job_id}/rediscovery", headers=recruiter.headers)).json()
+    assert after["scoring_running"] is False
+    ranked = after["candidates"]
+    assert [c["candidate_id"] for c in ranked] == [str(c2), str(c1), str(c3)]
+    assert ranked[0]["score"]["status"] == "SCORED"
+    assert ranked[0]["score"]["total_score"] > ranked[1]["score"]["total_score"]
+    assert ranked[0]["score"]["fit_gap_report"]["strengths"]
+    assert ranked[0]["score"]["must_have_detail"]["matched"]
+    assert ranked[0]["score"]["experience_detail"]["entries"] is not None
+    assert ranked[0]["stale_score"] is False
+    assert ranked[1]["stale_score"] is False
+    assert ranked[2]["score"] is None
+    assert ranked[2]["stale_score"] is False
+
+    # Newer PARSED CV for c1 flips stale_score = True while keeping c1's existing score visible.
+    _, newer_cv1 = _insert_candidate_cv(
+        recruiter,
+        full_name="Nguyễn Cao Tương Đồng",
+        candidate_id=c1,
+        vector=_unit_vector(0.0),
+        file_name="c1-v2.docx",
+        created_at_sql="now() + interval '1 minute'",
+        objects=objects,
+    )
+    stale_view = (
+        await client.get(f"/api/jobs/{job_id}/rediscovery", headers=recruiter.headers)
+    ).json()["candidates"]
+    c1_entry = next(c for c in stale_view if c["candidate_id"] == str(c1))
+    assert c1_entry["cv_document_id"] == str(newer_cv1)
+    assert c1_entry["score"]["cv_document_id"] == str(cv1)
+    assert c1_entry["stale_score"] is True
+
+    # AI Usage Ledger recorded SCORING and EMBEDDING against ref_type = 'rediscovery_score'.
+    usage_features = query(
+        recruiter,
+        "SELECT feature, ref_type FROM ai_usage_entries"
+        " WHERE ref_type = 'rediscovery_score' ORDER BY feature",
+    )
+    assert {"feature": "SCORING", "ref_type": "rediscovery_score"} in usage_features
+    assert {"feature": "EMBEDDING", "ref_type": "rediscovery_score"} in usage_features
+    assert sum(1 for r in usage_features if r["feature"] == "SCORING") == 2
+
+    # Audit Log recorded job.rediscovery_scoring_started on the Job.
+    tl = (await client.get(f"/api/jobs/{job_id}/timeline", headers=recruiter.headers)).json()[
+        "items"
+    ]
+    assert tl[0]["action"] == "job.rediscovery_scoring_started"
+    assert tl[0]["after"] == {"top_k": 2, "candidate_count": 2}
+
+    # FR-A1.6 & FR-A0 invariant: ZERO Applications or email_messages created.
+    assert query(recruiter, "SELECT id FROM applications") == []
+    assert query(recruiter, "SELECT id FROM email_messages") == []
+
+    # Re-scoring Top 2 upserts existing (job_id, candidate_id) rows without duplicating rows,
+    # and picks newly added higher-similarity candidates rather than hiding them behind old scores.
+    c_new_top, _ = _insert_candidate_cv(
+        recruiter,
+        full_name="Phạm Ứng Viên Mới Rất Khớp",
+        email="newtop@example.com",
+        vector=_unit_vector(0.01),
+        objects=objects,
+    )
+    enqueued.clear()
+    rescore = await client.post(
+        f"/api/jobs/{job_id}/rediscovery/score",
+        headers=recruiter.headers,
+        json={"top_k": 2},
+    )
+    assert rescore.status_code == 202
+    assert set(rescore.json()["candidate_ids"]) == {str(c1), str(c_new_top)}
+    assert query(
+        recruiter,
+        "SELECT count(*) AS n FROM rediscovery_scores WHERE job_id = :jid",
+        jid=job_id,
+    ) == [{"n": 3}]
+
+
+async def test_rediscovery_scoring_validation_guards_budget_and_agent_domain_service(
+    client: AsyncClient,
+    recruiter: User,
+    objects: dict[str, bytes],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    enqueued: list[tuple[str, ...]] = []
+    monkeypatch.setattr(rediscovery.score_candidate, "delay", lambda *args: enqueued.append(args))
+    monkeypatch.setattr(
+        rediscovery, "embedder_from_env", lambda m, **_: RecordingEmbedder(_unit_vector(0.0))
+    )
+
+    # Validation: top_k outside 1..50 -> 422.
+    confirmed_job = make_job(recruiter, objects, confirmed=True)
+    for bad_k in (0, 51):
+        assert (
+            await client.post(
+                f"/api/jobs/{confirmed_job}/rediscovery/score",
+                headers=recruiter.headers,
+                json={"top_k": bad_k},
+            )
+        ).status_code == 422
+
+    # Unconfirmed Job -> 409.
+    unconfirmed_job = make_job(recruiter, objects, confirmed=False)
+    assert (
+        await client.post(
+            f"/api/jobs/{unconfirmed_job}/rediscovery/score", headers=recruiter.headers
+        )
+    ).status_code == 409
+
+    # Empty Talent Pool -> 409.
+    assert (
+        await client.post(f"/api/jobs/{confirmed_job}/rediscovery/score", headers=recruiter.headers)
+    ).status_code == 409
+
+    # Seed one candidate.
+    cand_id, _ = _insert_candidate_cv(
+        recruiter, full_name="Candidate One", vector=_unit_vector(0.0), objects=objects
+    )
+
+    # Unpriced reasoning model -> 503.
+    monkeypatch.setenv("LLM_REASONING_MODEL", "unpriced-reasoning")
+    assert (
+        await client.post(f"/api/jobs/{confirmed_job}/rediscovery/score", headers=recruiter.headers)
+    ).status_code == 503
+    monkeypatch.setenv("LLM_REASONING_MODEL", MODEL)
+
+    # Uncalibrated embedding model threshold -> 503.
+    monkeypatch.delitem(embedding.THRESHOLDS, EMBEDDING_MODEL)
+    assert (
+        await client.post(f"/api/jobs/{confirmed_job}/rediscovery/score", headers=recruiter.headers)
+    ).status_code == 503
+    monkeypatch.setitem(embedding.THRESHOLDS, EMBEDDING_MODEL, 0.9)
+
+    # Exceeded monthly AI Budget -> 402 before inserting rows or enqueueing.
+    set_tenant_limits(recruiter.tenant_id, budget_usd=Decimal("0.01"))
+    budget_resp = await client.post(
+        f"/api/jobs/{confirmed_job}/rediscovery/score", headers=recruiter.headers
+    )
+    assert budget_resp.status_code == 402
+    assert enqueued == []
+    assert query(recruiter, "SELECT id FROM rediscovery_scores") == []
+    set_tenant_limits(recruiter.tenant_id, budget_usd=Decimal("10.00"))
+
+    # Sync domain service for Agent `rediscover_candidates` tool with actor_type='AGENT'.
+    assert "job.rediscovery_scoring_started" in audit.AGENT_ALLOWED_ACTIONS
+    with tenant_session(recruiter.tenant_id) as session:
+        queued = rediscovery.start_rediscovery_scoring(
+            session,
+            recruiter.tenant_id,
+            uuid.UUID(confirmed_job),
+            recruiter.id,
+            actor_type="AGENT",
+        )
+    assert queued.candidate_ids == [cand_id]
+    assert enqueued == [(str(recruiter.tenant_id), confirmed_job, str(cand_id))]
+
+    tl = (
+        await client.get(f"/api/jobs/{confirmed_job}/timeline", headers=recruiter.headers)
+    ).json()["items"]
+    assert tl[0]["action"] == "job.rediscovery_scoring_started"
+    assert tl[0]["actor_type"] == "AGENT"
+    assert tl[0]["after"] == {"top_k": 20, "candidate_count": 1}
+    assert query(recruiter, "SELECT id FROM applications") == []
+
+
+async def test_rediscovery_score_error_isolation_and_manual_retry(
+    client: AsyncClient,
+    recruiter: User,
+    objects: dict[str, bytes],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    enqueued: list[tuple[str, ...]] = []
+    monkeypatch.setattr(rediscovery.score_candidate, "delay", lambda *args: enqueued.append(args))
+    monkeypatch.setattr(
+        rediscovery, "embedder_from_env", lambda m, **_: RecordingEmbedder(_unit_vector(0.0))
+    )
+
+    job_id = make_job(recruiter, objects, confirmed=True)
+    c_transient, _ = _insert_candidate_cv(
+        recruiter, full_name="Transient Fail", vector=_unit_vector(0.0), objects=objects
+    )
+    c_unusable, _ = _insert_candidate_cv(
+        recruiter, full_name="Deterministic Fail", vector=_unit_vector(0.1), objects=objects
+    )
+    c_missing_file, _ = _insert_candidate_cv(
+        recruiter, full_name="Missing File", vector=_unit_vector(0.15), objects=None
+    )
+    c_ok, _ = _insert_candidate_cv(
+        recruiter, full_name="Succeeds", vector=_unit_vector(0.2), objects=objects
+    )
+
+    resp = await client.post(
+        f"/api/jobs/{job_id}/rediscovery/score",
+        headers=recruiter.headers,
+        json={"top_k": 4},
+    )
+    assert resp.status_code == 202
+    assert len(enqueued) == 4
+
+    # 1. Transient error (retries exhausted in direct call) -> FAILED with LLM_UNAVAILABLE.
+    await _redis().delete(*ai.breaker_keys())
+
+    class _TransientLlm:
+        def structured(self, *_a: Any, **_kw: Any) -> Any:
+            raise TimeoutError("provider timeout")
+
+    monkeypatch.setattr(rediscovery, "llm_from_env", lambda model, **_: _TransientLlm())
+    rediscovery.score_candidate.apply(args=enqueued[0]).get()
+    await _redis().delete(*ai.breaker_keys())
+
+    # 2. Deterministic UnusableResponse -> FAILED with SCORING_FAILED, still billed.
+    monkeypatch.setattr(rediscovery, "llm_from_env", lambda model, **_: UnusableLlm({}, MODEL))
+    rediscovery.score_candidate.apply(args=enqueued[1]).get()
+
+    # 3. Missing CV object in storage -> FAILED with READ_FAILED (non-retryable).
+    rediscovery.score_candidate.apply(args=enqueued[2]).get()
+
+    # 4. Normal success isolated from the failures above.
+    monkeypatch.setattr(rediscovery, "llm_from_env", lambda model, **_: FakeLlm(SCORED, MODEL))
+    rediscovery.score_candidate.apply(args=enqueued[3]).get()
+
+    listed = (
+        await client.get(f"/api/jobs/{job_id}/rediscovery", headers=recruiter.headers)
+    ).json()["candidates"]
+    # SCORED candidate (c_ok) ranks first; FAILED candidates follow by similarity.
+    assert [c["candidate_id"] for c in listed] == [
+        str(c_ok),
+        str(c_transient),
+        str(c_unusable),
+        str(c_missing_file),
+    ]
+    by_id = {c["candidate_id"]: c["score"] for c in listed}
+    assert by_id[str(c_ok)]["status"] == "SCORED"
+    assert (by_id[str(c_transient)]["status"], by_id[str(c_transient)]["error_code"]) == (
+        "FAILED",
+        "LLM_UNAVAILABLE",
+    )
+    assert (by_id[str(c_unusable)]["status"], by_id[str(c_unusable)]["error_code"]) == (
+        "FAILED",
+        "SCORING_FAILED",
+    )
+    assert (by_id[str(c_missing_file)]["status"], by_id[str(c_missing_file)]["error_code"]) == (
+        "FAILED",
+        "READ_FAILED",
+    )
+    # Deterministic UnusableResponse still billed SCORING usage (FR-C1.4).
+    billed_scoring = query(
+        recruiter,
+        "SELECT count(*) AS n FROM ai_usage_entries"
+        " WHERE feature = 'SCORING' AND ref_type = 'rediscovery_score'",
+    )
+    assert billed_scoring == [{"n": 2}]
+
+    # Retrying deterministic SCORING_FAILED, READ_FAILED, or SCORED -> 409; missing -> 404.
+    assert (
+        await client.post(
+            f"/api/jobs/{job_id}/rediscovery/scores/{c_unusable}/retry", headers=recruiter.headers
+        )
+    ).status_code == 409
+    assert (
+        await client.post(
+            f"/api/jobs/{job_id}/rediscovery/scores/{c_missing_file}/retry",
+            headers=recruiter.headers,
+        )
+    ).status_code == 409
+    assert (
+        await client.post(
+            f"/api/jobs/{job_id}/rediscovery/scores/{c_ok}/retry", headers=recruiter.headers
+        )
+    ).status_code == 409
+    assert (
+        await client.post(
+            f"/api/jobs/{job_id}/rediscovery/scores/{uuid.uuid4()}/retry",
+            headers=recruiter.headers,
+        )
+    ).status_code == 404
+
+    # Retrying LLM_UNAVAILABLE checks AI Budget -> 402 when exceeded.
+    enqueued.clear()
+    set_tenant_limits(recruiter.tenant_id, budget_usd=Decimal("0.00"))
+    assert (
+        await client.post(
+            f"/api/jobs/{job_id}/rediscovery/scores/{c_transient}/retry", headers=recruiter.headers
+        )
+    ).status_code == 402
+    assert enqueued == []
+    set_tenant_limits(recruiter.tenant_id, budget_usd=Decimal("10.00"))
+
+    # Retrying LLM_UNAVAILABLE succeeds (202), records Audit Log, re-enqueues task.
+    retried = await client.post(
+        f"/api/jobs/{job_id}/rediscovery/scores/{c_transient}/retry", headers=recruiter.headers
+    )
+    assert retried.status_code == 202
+    assert retried.json()["status"] == "PENDING"
+    assert retried.json()["error_code"] is None
+    assert enqueued == [(str(recruiter.tenant_id), job_id, str(c_transient))]
+
+    tl = (await client.get(f"/api/jobs/{job_id}/timeline", headers=recruiter.headers)).json()[
+        "items"
+    ]
+    assert tl[0]["action"] == "job.rediscovery_score_retried"
+    assert tl[0]["before"] == {"status": "FAILED", "error_code": "LLM_UNAVAILABLE"}
+    assert tl[0]["after"] == {
+        "candidate_id": str(c_transient),
+        "status": "PENDING",
+        "error_code": None,
+    }
+
+
+@pytest.mark.cross_tenant
+async def test_rediscovery_scoring_enforces_cross_tenant_rls_isolation(
+    client: AsyncClient,
+    recruiter: User,
+    objects: dict[str, bytes],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(rediscovery.score_candidate, "delay", lambda *args: None)
+    monkeypatch.setattr(
+        rediscovery, "embedder_from_env", lambda m, **_: RecordingEmbedder(_unit_vector(0.0))
+    )
+    other = make_user()
+
+    job_a = make_job(recruiter, objects, confirmed=True)
+    job_b = make_job(other, objects, confirmed=True)
+    cand_a, _ = _insert_candidate_cv(
+        recruiter, full_name="Tenant A Cand", vector=_unit_vector(0.0), objects=objects
+    )
+    assert (
+        await client.post(
+            f"/api/jobs/{job_a}/rediscovery/score",
+            headers=recruiter.headers,
+            json={"top_k": 5},
+        )
+    ).status_code == 202
+    query(
+        recruiter,
+        "UPDATE rediscovery_scores SET status = 'FAILED', error_code = 'LLM_UNAVAILABLE'"
+        " WHERE job_id = :jid RETURNING id",
+        jid=job_a,
+    )
+
+    # Tenant B gets 404 on Tenant A's Job scoring and retry endpoints (SAD §4.3).
+    assert (
+        await client.post(
+            f"/api/jobs/{job_a}/rediscovery/score", headers=other.headers, json={"top_k": 5}
+        )
+    ).status_code == 404
+    assert (
+        await client.post(
+            f"/api/jobs/{job_a}/rediscovery/scores/{cand_a}/retry", headers=other.headers
+        )
+    ).status_code == 404
+    # Tenant B gets 404 trying to retry Tenant A's Candidate on Tenant B's Job.
+    assert (
+        await client.post(
+            f"/api/jobs/{job_b}/rediscovery/scores/{cand_a}/retry", headers=other.headers
+        )
+    ).status_code == 404

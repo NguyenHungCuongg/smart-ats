@@ -135,6 +135,7 @@ export default function JobPage({ params }: PageProps<"/jobs/[id]">) {
               <Rediscovery
                 job={job}
                 editable={editable}
+                onActivity={() => setActivityVersion((v) => v + 1)}
                 onAdded={() => {
                   setPipelineVersion((v) => v + 1);
                   setScoringVersion((v) => v + 1);
