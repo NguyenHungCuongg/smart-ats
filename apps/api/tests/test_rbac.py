@@ -303,7 +303,11 @@ MATRIX: list[tuple[str, dict[str, str], list[Probe] | str]] = [
             call("PATCH", "/api/jobs/{job}", json={"location": "HCM"}),
         ],
     ),
-    ("Bật/tắt Public Apply Link (FR-A3.4)", {"REVIEWER": DENIED}, "FR-A3.4"),
+    (
+        "Bật/tắt Public Apply Link (FR-A3.4)",
+        {"REVIEWER": DENIED},
+        [call("PATCH", "/api/jobs/{job}/public-apply", json={"enabled": True})],
+    ),
     (
         "Kết nối, ngắt kết nối Facebook Page (FR-A3.5)",
         {"RECRUITER": DENIED, "REVIEWER": DENIED},
