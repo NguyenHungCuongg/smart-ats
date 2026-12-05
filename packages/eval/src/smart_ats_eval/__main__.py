@@ -1,20 +1,17 @@
 """Print the Experiment 1 comparison table: python -m smart_ats_eval DATASET [--split] [--runs]."""
 
 import argparse
-import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
 from smart_ats_eval import dataset, harness
 from smart_ats_eval.baseline import Bm25Baseline
-from smart_ats_eval.cache import CachedEmbedder, CachedLlm
+from smart_ats_eval.cache import provider_clients
 from smart_ats_eval.config_a import ConfigA
 from smart_ats_eval.config_b import ConfigB
 from smart_ats_eval.config_d import ConfigD, Parser
-from smart_ats_scoring.embedding import embedder_from_env
-from smart_ats_scoring.llm import has_llm_key, llm_from_env, llm_provider
-from smart_ats_scoring.pricing import price
+from smart_ats_scoring.llm import has_llm_key
 
 
 def configs(cache: Path | None = None) -> list[harness.Config]:
@@ -25,22 +22,7 @@ def configs(cache: Path | None = None) -> list[harness.Config]:
     """
     found: list[harness.Config] = [Bm25Baseline()]
     if has_llm_key():
-        model = os.environ["LLM_REASONING_MODEL"]
-        extraction_model = os.environ["LLM_EXTRACTION_MODEL"]
-        for name in (model, extraction_model):
-            if price(name) is None:  # before any call, so no spend goes unpriced
-                sys.exit(f"No price for model {name} in smart_ats_scoring.pricing.PRICES.")
-        try:
-            # Refuses a model with no price or no similarity threshold.
-            embedder = embedder_from_env(os.environ["EMBEDDING_MODEL"])
-        except LookupError as e:
-            sys.exit(f"{e}.")
-        extraction = llm_from_env(extraction_model)
-        reasoning = llm_from_env(model)
-        if cache:
-            extraction = CachedLlm(extraction, cache, extraction_model)
-            reasoning = CachedLlm(reasoning, cache, model)
-            embedder = CachedEmbedder(embedder, cache)
+        extraction, reasoning, embedder, extraction_model, model = provider_clients(cache)
         # One parse per document for every Config, so they differ only in how they score.
         parser = Parser(extraction)
         found += [
@@ -72,15 +54,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.runs < 1:
         parser.error("--runs must be at least 1")
     data = dataset.load(args.dataset)
-    # Gemini's free tier trains on prompts (FR-C1.5): refuse before any call, key or not, a
-    # real CV whose owner has not agreed to that.
-    if llm_provider() == "gemini" and any(
-        cv.source != "synthetic" and not cv.free_tier_consent for job in data.jobs for cv in job.cvs
-    ):
-        sys.exit(
-            "LLM_PROVIDER=gemini takes synthetic CVs, or real ones with free_tier_consent;"
-            " this dataset has a real one without it."
-        )
+    dataset.refuse_unconsented_free_tier(data)
     print(harness.compare(data, configs(args.cache), args.split, args.runs))
 
 

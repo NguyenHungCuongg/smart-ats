@@ -387,6 +387,17 @@ def _scale(grade: int) -> float:
     return (grade - 1) * 25.0
 
 
+def technical_score(coverage_ratio: float, has_must_have: bool, technical_grade: int) -> float:
+    """FR-A1.3 axis table: Technical Fit is 60% Must-have Coverage and 40% rubric, or the rubric
+    alone when the Job has no must-have skill. Rounded to the 2 decimals stored, so the Total
+    adds up from the Axis Scores shown."""
+    rubric_technical = _scale(technical_grade)
+    return round(
+        0.6 * coverage_ratio * 100 + 0.4 * rubric_technical if has_must_have else rubric_technical,
+        2,
+    )
+
+
 def score(
     criteria: dict[str, Any],
     profile: dict[str, Any],
@@ -441,14 +452,10 @@ def score(
         part: [_ground(claim, cv_and_jd if part == "gaps" else cv) for claim in result.data[part]]
         for part in _REPORT_PARTS
     }
-    # FR-A1.3 axis table: Technical Fit is 60% Must-have Coverage and 40% rubric, or the rubric
-    # alone when the Job has no must-have skill. Rounded to the 2 decimals stored, so the Total
-    # adds up from the Axis Scores shown.
-    rubric_technical = _scale(rubric["technical"]["grade"])
-    has_must_have = bool(coverage.matched or coverage.missing)
-    technical = round(
-        0.6 * coverage.ratio * 100 + 0.4 * rubric_technical if has_must_have else rubric_technical,
-        2,
+    technical = technical_score(
+        coverage.ratio,
+        bool(coverage.matched or coverage.missing),
+        rubric["technical"]["grade"],
     )
     soft_skills = _scale(rubric["soft_skills"]["grade"])
     experience = _scale(rubric["experience"]["grade"])
