@@ -18,6 +18,7 @@ import {
 } from "../criteria";
 import { canEdit } from "../lifecycle";
 import { Activity } from "./activity";
+import { Campaign } from "./campaign";
 import { MetadataForm, StatusActions } from "./lifecycle";
 import { Pipeline } from "./pipeline";
 import { PublicApplySection } from "./public-apply";
@@ -162,6 +163,16 @@ export default function JobPage({ params }: PageProps<"/jobs/[id]">) {
               onActivity={() => setActivityVersion((v) => v + 1)}
               onStageChanged={() => {
                 setPipelineVersion((v) => v + 1);
+                setActivityVersion((v) => v + 1);
+              }}
+            />
+            <Campaign
+              job={job}
+              editable={editable}
+              onActivity={() => setActivityVersion((v) => v + 1)}
+              onJobUpdated={() => {
+                setVersion((v) => v + 1);
+                setScoringVersion((v) => v + 1);
                 setActivityVersion((v) => v + 1);
               }}
             />

@@ -337,23 +337,26 @@ Index `(tenant_id, email)`: tìm lời mời đang chờ của một email.
 
 ### `campaigns`
 
-| Cột                                    | Kiểu               | Ghi chú                                                                                                   |
-| -------------------------------------- | ------------------ | --------------------------------------------------------------------------------------------------------- |
-| id                                     | uuid PK            | đồng thời là `thread_id` của LangGraph                                                                    |
-| tenant_id                              | uuid NN            |                                                                                                           |
-| job_id                                 | uuid FK → jobs NN  |                                                                                                           |
-| brief                                  | text NN            | Campaign Brief                                                                                            |
-| target_count                           | int NN             |                                                                                                           |
-| status                                 | text NN            | `PLANNING`, `EXECUTING`, `REFLECTING`, `AWAITING_DECISION`, `APPROVED`, `REJECTED`, `FAILED`, `CANCELLED` |
-| escalation_reason                      | text               | có giá trị khi Checkpoint là Escalation                                                                   |
-| reflection_count                       | int NN             | giới hạn mỗi lượt: FR-A0                                                                                  |
-| revision_count                         | int NN             | giới hạn: FR-A0                                                                                           |
-| cost_cap_usd                           | numeric(8,2) NN    |                                                                                                           |
-| created_by                             | uuid FK → users NN |                                                                                                           |
-| decided_by                             | uuid FK → users    |                                                                                                           |
-| created_at, checkpoint_at, finished_at | timestamptz        |                                                                                                           |
+| Cột                                                | Kiểu               | Ghi chú                                                                                                                                                                        |
+| -------------------------------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| id                                                 | uuid PK            | đồng thời là `thread_id` của LangGraph                                                                                                                                         |
+| tenant_id                                          | uuid NN            |                                                                                                                                                                                |
+| job_id                                             | uuid FK → jobs NN  | index `(tenant_id, job_id, created_at DESC, id DESC)`; unique partial index `(tenant_id, job_id)` khi `status IN ('PLANNING', 'EXECUTING', 'REFLECTING', 'AWAITING_DECISION')` |
+| brief                                              | text NN            | Campaign Brief                                                                                                                                                                 |
+| target_count                                       | int NN             | `CHECK (target_count BETWEEN 1 AND 50)`                                                                                                                                        |
+| status                                             | text NN            | `PLANNING`, `EXECUTING`, `REFLECTING`, `AWAITING_DECISION`, `APPROVED`, `REJECTED`, `FAILED`, `CANCELLED`                                                                      |
+| escalation_reason                                  | text               | có giá trị khi Checkpoint là Escalation                                                                                                                                        |
+| error_code                                         | text               | khi `FAILED`: `COST_CAP_EXCEEDED`, `AI_BUDGET_EXCEEDED`, `TIME_BUDGET_EXCEEDED`, `LLM_UNAVAILABLE`, `UNPRICED_MODEL`, `PLAN_FAILED`, `STUCK`                                   |
+| reflection_count                                   | int NN             | giới hạn mỗi lượt: FR-A0                                                                                                                                                       |
+| revision_count                                     | int NN             | giới hạn: FR-A0                                                                                                                                                                |
+| cost_cap_usd                                       | numeric(8,2) NN    | mặc định theo FR-A0                                                                                                                                                            |
+| attempts                                           | int NN default 0   | số lần enqueue task chạy Campaign, kể cả lần đầu (SAD §6)                                                                                                                      |
+| enqueued_at                                        | timestamptz        | lần enqueue hoặc heartbeat bước gần nhất; lượt quét `beat` dựa vào đây để phát hiện dòng treo `STUCK` (SAD §6)                                                                 |
+| created_by                                         | uuid FK → users NN |                                                                                                                                                                                |
+| decided_by                                         | uuid FK → users    |                                                                                                                                                                                |
+| created_at, checkpoint_at, finished_at, updated_at | timestamptz        |                                                                                                                                                                                |
 
-### `campaign_events` — log lập luận và tool, chỉ append
+### `campaign_events` — log lập luận và tool, chỉ append (`ats_app` chỉ có `INSERT` và `SELECT`)
 
 | Cột         | Kiểu                   | Ghi chú                                                                             |
 | ----------- | ---------------------- | ----------------------------------------------------------------------------------- |
@@ -367,18 +370,19 @@ Index `(tenant_id, email)`: tìm lời mời đang chờ của một email.
 
 ### `campaign_proposals` — những gì agent đề xuất tại Checkpoint
 
-| Cột            | Kiểu                   | Ghi chú                                        |
-| -------------- | ---------------------- | ---------------------------------------------- |
-| id             | uuid PK                |                                                |
-| tenant_id      | uuid NN                |                                                |
-| campaign_id    | uuid FK → campaigns NN |                                                |
-| kind           | text NN                | `SHORTLIST`, `REDISCOVERY`, `WHAT_IF`          |
-| application_id | uuid FK → applications | dùng cho `SHORTLIST`                           |
-| candidate_id   | uuid FK → candidates   | dùng cho `REDISCOVERY`                         |
-| payload        | jsonb NN               | ví dụ thay đổi what-if và tác động đã tính     |
-| accepted       | boolean                | có giá trị khi Recruiter Decision được áp dụng |
+| Cột            | Kiểu                   | Ghi chú                                                               |
+| -------------- | ---------------------- | --------------------------------------------------------------------- |
+| id             | uuid PK                |                                                                       |
+| tenant_id      | uuid NN                |                                                                       |
+| campaign_id    | uuid FK → campaigns NN | index `(tenant_id, campaign_id, id)`                                  |
+| kind           | text NN                | `SHORTLIST`, `REDISCOVERY`, `WHAT_IF`                                 |
+| application_id | uuid FK → applications | dùng cho `SHORTLIST` (`candidate_id IS NULL`)                         |
+| candidate_id   | uuid FK → candidates   | dùng cho `REDISCOVERY` (`application_id IS NULL`)                     |
+| payload        | jsonb NN               | ví dụ điểm tóm tắt/thứ hạng hoặc thay đổi what-if và tác động đã tính |
+| accepted       | boolean                | có giá trị khi Recruiter Decision được áp dụng                        |
+| created_at     | timestamptz NN         |                                                                       |
 
-> **Bảng checkpoint của LangGraph** (`checkpoints`, `checkpoint_writes`, `checkpoint_blobs`, `checkpoint_migrations`) do `langgraph-checkpoint-postgres` tạo. Chúng được khóa theo `thread_id = campaigns.id`, nằm ngoài RLS (ADR-0001), và chỉ chứa id và tóm tắt, không bao giờ chứa văn bản CV.
+> **Bảng checkpoint của LangGraph** (`checkpoints`, `checkpoint_writes`, `checkpoint_blobs`, `checkpoint_migrations`) được tạo trước trong migration bởi `ats_owner` (cấp quyền DML cho `ats_app` để `ats_app` vẫn sở hữu 0 bảng). Chúng được khóa theo `thread_id = campaigns.id`, nằm ngoài RLS (ADR-0001), và chỉ chứa id và tóm tắt, không bao giờ chứa văn bản CV.
 
 ---
 

@@ -5,6 +5,7 @@ from app import (
     ai,
     apply,
     auth,
+    campaigns,
     channels,
     dashboard,
     events,
@@ -51,4 +52,5 @@ app.include_router(apply.router)
 app.include_router(usage.router)
 app.include_router(channels.router)
 app.include_router(channels.jobs_router)
+app.include_router(campaigns.router)
 app.include_router(dashboard.router)

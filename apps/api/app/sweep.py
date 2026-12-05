@@ -14,7 +14,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app import emails, jobs, outbox, rediscovery, scoring_runs, uploads
+from app import campaigns, emails, jobs, outbox, rediscovery, scoring_runs, uploads
 from app.db import sync_engine
 from app.worker import celery_app, tenant_task
 
@@ -158,6 +158,24 @@ def tenant(tenant_id: uuid.UUID, session: Session) -> None:
         else:
             sends.append((tid, str(email.id)))
     outbox.enqueue_after_commit(session, emails.send_email, *sends)
+
+    stuck_campaigns = []
+    for camp in _stuck(
+        session,
+        "campaigns",
+        "attempts",
+        "enqueued_at",
+        "SELECT id, job_id, created_by, attempts"
+        " FROM campaigns"
+        " WHERE status IN ('PLANNING', 'EXECUTING', 'REFLECTING')"
+        "  AND enqueued_at < now() - :after"
+        " FOR NO KEY UPDATE SKIP LOCKED",
+    ):
+        if camp.attempts >= MAX_ATTEMPTS:
+            campaigns.fail_campaign(session, camp.id, camp.job_id, camp.created_by, "STUCK")
+        else:
+            stuck_campaigns.append((tid, str(camp.id)))
+    outbox.enqueue_after_commit(session, campaigns.run_campaign, *stuck_campaigns)
 
 
 def _stuck(session: Session, table: str, attempts: str, enqueued_at: str, select: str) -> Any:

@@ -175,6 +175,31 @@ def record(
     )
 
 
+def record_id(
+    session: Session,
+    user_id: UUID | None,
+    feature: FeatureName,
+    usage: Usage,
+    ref_type: str,
+    ref_id: UUID,
+) -> UUID:
+    """Append one AI Usage Entry and return its id (used by Campaign cost attribution)."""
+    return UUID(
+        str(
+            session.execute(
+                text(
+                    "INSERT INTO ai_usage_entries (tenant_id, user_id, feature, model,"
+                    "  input_tokens, output_tokens, cached_tokens, cost_usd, ref_type, ref_id)"
+                    " VALUES (:tenant_id, :user_id, :feature, :model, :input_tokens,"
+                    "  :output_tokens, :cached_tokens, :cost_usd, :ref_type, :ref_id)"
+                    " RETURNING id"
+                ),
+                _usage_params(session.info["tenant_id"], user_id, feature, usage, ref_type, ref_id),
+            ).scalar_one()
+        )
+    )
+
+
 async def arecord(
     db: AsyncSession,
     user_id: UUID | None,

@@ -60,6 +60,7 @@ services:
       JWT_SECRET: ${JWT_SECRET:?set in .env}
       # Frozen into each Scoring Run, whose tasks then call the run's model (SAD §5.2).
       LLM_REASONING_MODEL: ${LLM_REASONING_MODEL:?set in .env}
+      LLM_EXTRACTION_MODEL: ${LLM_EXTRACTION_MODEL:?set in .env}
       # Frozen into Scoring Runs and used for Job criteria embeddings (SAD §5.2, §5.5).
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:?set in .env}
       # Used when Job criteria embeddings are generated on demand (FR-A1.6).
@@ -117,6 +118,14 @@ services:
 
   worker-agent:
     <<: *python-app
+    environment:
+      <<: [*python-env, *s3-env]
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      LLM_REASONING_MODEL: ${LLM_REASONING_MODEL:?set in .env}
+      LLM_EXTRACTION_MODEL: ${LLM_EXTRACTION_MODEL:?set in .env}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:?set in .env}
     command:
       [
         "watchfiles",

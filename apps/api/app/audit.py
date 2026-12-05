@@ -40,6 +40,10 @@ AuditAction = Literal[
     "job.interview_questions_requested",
     "job.rediscovery_scoring_started",
     "job.rediscovery_score_retried",
+    "job.campaign_started",
+    "job.campaign_checkpoint_reached",
+    "job.campaign_cancelled",
+    "job.campaign_failed",
     "rediscovery_score.scored",
     "talent_pool.cvs_uploaded",
     "talent_pool.cv_parse_retried",
@@ -70,15 +74,16 @@ AGENT_ALLOWED_ACTIONS: frozenset[str] = frozenset(
         "job.scoring_run_started",
         "job.interview_questions_requested",
         "job.rediscovery_scoring_started",
+        "job.campaign_checkpoint_reached",
     }
 )
 
 _INSERT_AUDIT_LOG = text(
     "INSERT INTO audit_logs ("
-    "  tenant_id, actor_type, actor_user_id, action, entity_type, entity_id,"
+    "  tenant_id, actor_type, actor_user_id, campaign_id, action, entity_type, entity_id,"
     "  before, after, request_id, ip"
     ") VALUES ("
-    "  :tenant_id, :actor_type, :actor_user_id, :action, :entity_type, :entity_id,"
+    "  :tenant_id, :actor_type, :actor_user_id, :campaign_id, :action, :entity_type, :entity_id,"
     "  CAST(:before AS jsonb), CAST(:after AS jsonb), NULL, CAST(:ip AS inet)"
     ")"
 )
@@ -104,6 +109,7 @@ def _params(
     *,
     actor_type: ActorType,
     actor_user_id: UUID | None,
+    campaign_id: UUID | None,
     action: AuditAction,
     entity_id: UUID,
     before: Mapping[str, Any] | None,
@@ -125,6 +131,7 @@ def _params(
         "tenant_id": tenant_id,
         "actor_type": actor_type,
         "actor_user_id": actor_user_id,
+        "campaign_id": campaign_id,
         "action": action,
         "entity_type": entity_type,
         "entity_id": entity_id,
@@ -139,6 +146,7 @@ def record(
     *,
     actor_type: ActorType,
     actor_user_id: UUID | None = None,
+    campaign_id: UUID | None = None,
     action: AuditAction,
     entity_id: UUID,
     before: Mapping[str, Any] | None = None,
@@ -152,6 +160,7 @@ def record(
             session.info["tenant_id"],
             actor_type=actor_type,
             actor_user_id=actor_user_id,
+            campaign_id=campaign_id,
             action=action,
             entity_id=entity_id,
             before=before,
@@ -166,6 +175,7 @@ async def arecord(
     *,
     actor_type: ActorType,
     actor_user_id: UUID | None = None,
+    campaign_id: UUID | None = None,
     action: AuditAction,
     entity_id: UUID,
     before: Mapping[str, Any] | None = None,
@@ -179,6 +189,7 @@ async def arecord(
             db.info["tenant_id"],
             actor_type=actor_type,
             actor_user_id=actor_user_id,
+            campaign_id=campaign_id,
             action=action,
             entity_id=entity_id,
             before=before,

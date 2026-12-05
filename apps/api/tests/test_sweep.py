@@ -12,7 +12,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 
-from app import emails, jobs, rediscovery, scoring_runs, storage, sweep, uploads
+from app import campaigns, emails, jobs, rediscovery, scoring_runs, storage, sweep, uploads
 from app.db import sync_engine, tenant_session
 from app.main import app
 from smart_ats_scoring import pricing
@@ -54,6 +54,7 @@ def enqueued(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, tuple[str, ...]
         scoring_runs.score_application,
         scoring_runs.generate_interview_questions,
         rediscovery.score_candidate,
+        campaigns.run_campaign,
         emails.send_email,
         sweep.tenant,
     ):
