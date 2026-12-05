@@ -144,6 +144,10 @@ _Avoid_: Feedback
 A Checkpoint reached because the Campaign could not meet its target, with the reason stated.
 _Avoid_: Failure (that is a technical error)
 
+**Qualified Application**:
+A scored Application outside the terminal Stages that meets every must-have skill and reaches the minimum Total; a Campaign's target counts these.
+_Avoid_: Good candidate, passing
+
 **What-if Suggestion**:
 A proposed criteria change with its computed effect on the Shortlist, shown at a Checkpoint and applied only by a Recruiter.
 _Avoid_: Auto-adjustment, relaxation

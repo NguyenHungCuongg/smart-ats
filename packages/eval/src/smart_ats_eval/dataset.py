@@ -2,10 +2,13 @@
 
 import json
 import statistics
+import sys
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Any
+
+from smart_ats_scoring.llm import llm_provider
 
 SPLITS = ("dev", "test")
 SOURCES = ("real", "synthetic")
@@ -90,6 +93,18 @@ def _job(raw: dict[str, Any], raters: tuple[str, ...], as_of: date) -> Job:
             f"{where}: {rater}'s top5 must name 5 distinct CVs of this Job",
         )
     return Job(raw["id"], raw["split"], raw["title"], raw["jd_text"], cvs, top5, as_of)
+
+
+def refuse_unconsented_free_tier(data: Dataset) -> None:
+    """Gemini's free tier trains on prompts (FR-C1.5): exit before any call, key or not, when
+    a real CV's owner has not agreed to that."""
+    if llm_provider() == "gemini" and any(
+        cv.source != "synthetic" and not cv.free_tier_consent for job in data.jobs for cv in job.cvs
+    ):
+        sys.exit(
+            "LLM_PROVIDER=gemini takes synthetic CVs, or real ones with free_tier_consent;"
+            " this dataset has a real one without it."
+        )
 
 
 def _check(ok: bool, message: str) -> None:

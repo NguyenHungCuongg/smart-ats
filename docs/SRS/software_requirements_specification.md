@@ -174,6 +174,10 @@ CHECKPOINT — dừng; lưu state; worker được giải phóng
 
 > **Nguyên tắc bất biến (Invariant):** Trước khi có Recruiter Decision, Agent **chỉ** được tạo dữ liệu dẫn xuất (Scoring Run, Score Result, đề xuất Rediscovery, What-if Suggestion, câu hỏi phỏng vấn). Agent **không** được đổi Stage, tạo Application, gửi email, hay thay đổi tiêu chí/trọng số của Job. Mọi thay đổi đó chỉ xảy ra trong bước áp dụng Recruiter Decision và được ghi Audit Log dưới tên Recruiter. Bất biến này được kiểm tra bằng test tự động (quyền tool ở tầng code, không dựa vào prompt).
 
+**Qualified Application (`qualified`):** một Application `SCORED` không ở Stage kết thúc (`HIRED`, `REJECTED`), có Must-have Coverage = 100% (kể cả Job không khai báo must-have) và Total ≥ 60 (thang 0–100). `qualified_count` đếm các Application này; luật nằm một chỗ trong thư viện Scoring.
+
+**What-if Suggestion:** `simulate_criteria_change` thử chuyển từng must-have mà còn hồ sơ thiếu sang nice-to-have (và từng cặp 2 kỹ năng) và dịch 10 điểm % trọng số từ một trục sang trục khác, tính lại Must-have Coverage, Technical Fit và Total từ điểm đã lưu (FR-A1.3). Chỉ phương án làm tăng `qualified_count` được giữ lại, xếp theo mức tăng giảm dần rồi theo số thay đổi tiêu chí ít nhất.
+
 **Trạng thái Campaign:**
 
 | Trạng thái          | Ý nghĩa                                                                   |

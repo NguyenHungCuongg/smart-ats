@@ -97,16 +97,17 @@ SeaweedFS serves the S3 API on `127.0.0.1:8333` (credentials from `S3_ACCESS_KEY
 
 Run from the repo root. Hostnames in `.env` are Compose service names; use `localhost` when running a process directly on the host.
 
-| Task                                   | Command                                                                            |
-| -------------------------------------- | ---------------------------------------------------------------------------------- |
-| Web dev server (http://localhost:3000) | `pnpm --filter @smart-ats/web dev`                                                 |
-| Web production build                   | `pnpm --filter @smart-ats/web build`                                               |
-| API dev server (http://localhost:8000) | `uv run --directory apps/api uvicorn app.main:app --reload`                        |
-| Celery worker (one queue)              | `uv run --env-file .env celery --workdir apps/api -A app.worker worker -Q default` |
-| Celery Beat                            | `uv run --env-file .env celery --workdir apps/api -A app.worker beat`              |
-| New migration                          | `uv run --directory apps/api alembic revision -m "<message>"`                      |
-| Seed demo tenant, Admin and Recruiter  | `docker compose run --rm -e SEED_PASSWORD=<password> migrate python -m app.seed`   |
-| Eval comparison table (Experiment 1)   | `uv run python -m smart_ats_eval packages/eval/datasets/scratch-v1.json`           |
+| Task                                                           | Command                                                                                                       |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Web dev server (http://localhost:3000)                         | `pnpm --filter @smart-ats/web dev`                                                                            |
+| Web production build                                           | `pnpm --filter @smart-ats/web build`                                                                          |
+| API dev server (http://localhost:8000)                         | `uv run --directory apps/api uvicorn app.main:app --reload`                                                   |
+| Celery worker (one queue)                                      | `uv run --env-file .env celery --workdir apps/api -A app.worker worker -Q default`                            |
+| Celery Beat                                                    | `uv run --env-file .env celery --workdir apps/api -A app.worker beat`                                         |
+| New migration                                                  | `uv run --directory apps/api alembic revision -m "<message>"`                                                 |
+| Seed demo tenant, Admin and Recruiter                          | `docker compose run --rm -e SEED_PASSWORD=<password> migrate python -m app.seed`                              |
+| Eval comparison table (Experiment 1)                           | `uv run python -m smart_ats_eval packages/eval/datasets/scratch-v1.json`                                      |
+| Eval table of the fixed Baseline (Experiment 3), calls the API | `uv run --env-file .env python -m smart_ats_eval.experiment3_cli packages/eval/scenarios/experiment3-v1.json` |
 
 Queues: `llm`, `default`, `agent`, `email`. Health check: `GET /api/health`; readiness (DB, Redis, object storage): `GET /api/ready`. Progress events (SSE): `POST /api/events/ticket` with the access token returns a one-time ticket (lifetime: ADR-0003) for `GET /api/events?ticket=...`; workers send with `app.events.publish`. The seed creates tenant `demo` with Company Admin `admin@demo.local` and Recruiter `recruiter@demo.local`, both with `SEED_PASSWORD`; rerunning it changes nothing. It runs in the `migrate` service as `ats_owner`, because `ats_app` can read only its own tenant and write none. Sign in at https://localhost/login: the refresh cookie is `Secure` and `SameSite=Strict`, so the web app and the API must share the Caddy origin (`NEXT_PUBLIC_API_URL`), not run on separate ports. Social sharing and Facebook Page connection (FR-A3.5, SAD §5.6): Facebook sharing requires `FACEBOOK_APP_ID` in `.env` (forwarded to `web` as `NEXT_PUBLIC_FACEBOOK_APP_ID`); without it, the Facebook button is hidden. Facebook Page connection requires `FACEBOOK_APP_ID`, `FACEBOOK_APP_SECRET`, `FACEBOOK_REDIRECT_URI` (registered in the Meta app's Valid OAuth Redirect URIs) and `CHANNEL_TOKEN_KEY` (Fernet key for encrypting Page access tokens at rest); `FACEBOOK_GRAPH_VERSION` defaults to `v26.0`.
 

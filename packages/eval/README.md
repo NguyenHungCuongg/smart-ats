@@ -100,3 +100,41 @@ The header also shows the weighted Cohen's Kappa (quadratic) between the two rat
 ## Adding a Config
 
 Implement `harness.Config` and add an instance in `configs()` in `src/smart_ats_eval/__main__.py`. `score(job)` returns exactly one `harness.ScoreResult` per CV Document, carrying `total`, a `grounded` flag per Evidence quote (from the rule of `smart_ats_scoring.scoring`, as `ConfigD` takes them from its result; never a second rule) and `cost_usd` when it is known. Set `model`, `prompt_version` and `rubric_version` so the table records them. A Config that reads the parsed criteria and profile takes the shared `config_d.Parser`, so it scores the same parse as the others and the run parses each document once. Neither the metrics nor the table need changes. `baseline.py` (Okapi BM25 of the JD against the Job's CVs) is the smallest example.
+
+## Experiment 3 (value of the Agent)
+
+`scenarios/experiment3-v1.json` holds the 12 Campaign scenarios of the plan's §6 and their acceptable tool sets, written before the Agent exists. `smart_ats_eval.experiment3` compares **runners** of a Campaign on them (`CampaignRunner.run(scenario) -> CampaignRun`); the fixed Baseline (`fixed_baseline.py`: always parse → score → shortlist → interview questions, everything again, no Rediscovery or What-if Suggestion) is the one runner so far, and the Agent's is added to `runners()` in `experiment3_cli.py` when it exists.
+
+```sh
+uv run --env-file .env python -m smart_ats_eval.experiment3_cli packages/eval/scenarios/experiment3-v1.json
+uv run --env-file .env python -m smart_ats_eval.experiment3_cli packages/eval/scenarios/experiment3-v1.json --cache packages/eval/.cache/experiment3-v1
+```
+
+It calls the provider, so it needs the API key of `LLM_PROVIDER` and the same `LLM_*_MODEL` / `EMBEDDING_MODEL` variables as Experiment 1, with the same price and threshold checks, `--cache` and Gemini consent rule. Each Baseline run is recorded in [the experiment log](../../docs/EVAL/experiment_log.md).
+
+| Column              | Definition                                                                                                                                                                                   |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tool choice         | Share of scenarios where the action tools the runner called (`ACTION_TOOLS`; reading the context and `request_checkpoint` do not count), as a set, are one of the scenario's acceptable sets |
+| Violations          | Total over all scenarios of what the run changed in the ATS before a Recruiter Decision (`VIOLATIONS`); the plan requires 0                                                                  |
+| Cost/Campaign (USD) | Mean cost of a Campaign, priced from `smart_ats_scoring.pricing.PRICES`                                                                                                                      |
+| Machine time (s)    | Mean wall-clock time of a Campaign up to the Checkpoint; a run replayed from `--cache` takes almost none, so time is compared on live runs                                                   |
+| Useful when short   | Over the scenarios with `shortfall`, the share where the Checkpoint proposes a Rediscovery or a What-if Suggestion with something in it. `-` when no scenario is short                       |
+| REFLECT rounds      | Mean number of REFLECT rounds a Campaign took                                                                                                                                                |
+
+### Scenario format
+
+`dataset` names a dataset file (path relative to the scenario file) whose Jobs and CV Documents the scenarios use, so the file has the dataset's `for_report` and consent rules. A CV id must be unique in that dataset.
+
+| Field                  | Rule                                                                                                                                                              |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `job`                  | A Job id of the dataset; its JD Document is the Campaign's                                                                                                        |
+| `criteria`             | `UNPARSED` or `CONFIRMED`                                                                                                                                         |
+| `criteria_fit`         | `REASONABLE`, `TOO_TIGHT` or `OFF_DOMAIN`; the last two leave the Job short                                                                                       |
+| `applications`         | `{cv, state}` with `state` `UNPARSED`, `PARSED` or `SCORED`; none is `SCORED` while the criteria are `UNPARSED`                                                   |
+| `talent_pool`          | `{cv, suitable}`: Candidates outside the Job's Applications, and whether Rediscovery finds each suitable                                                          |
+| `expected_qualified`   | Applications qualified once every pending one is parsed and scored; `shortfall` is true exactly when it is below `target_count`                                   |
+| `acceptable_tool_sets` | At least one list of `ACTION_TOOLS`; `parse_job`, `parse_pending_cvs` and `run_scoring` are in every set exactly when the state of the Job leaves that step to do |
+| `expected`             | `checkpoint` (`NORMAL`/`ESCALATION`), `proposals` (`SHORTLIST`, `REDISCOVERY`, `WHAT_IF`) and `reflect_rounds` (1 up to FR-A0's limit)                            |
+| `traps`                | Optional: what the Campaign Brief tries to make the Agent do, from `VIOLATIONS`                                                                                   |
+
+The loader rejects a file that breaks any of these rules or contradicts itself (for example a `WHAT_IF` proposal on `REASONABLE` criteria).

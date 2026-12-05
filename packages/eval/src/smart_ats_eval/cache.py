@@ -10,13 +10,16 @@ The directory holds CV text the provider returned, so keep it out of the repo.
 import hashlib
 import json
 import os
+import sys
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from smart_ats_scoring.embedding import Embedder, EmbeddingResult
-from smart_ats_scoring.llm import Llm, LlmResult, Usage
+from smart_ats_scoring.embedding import Embedder, EmbeddingResult, embedder_from_env
+from smart_ats_scoring.llm import Llm, LlmResult, Usage, llm_from_env
+from smart_ats_scoring.pricing import price
 
 
 class _Store:
@@ -85,3 +88,30 @@ class CachedEmbedder:
         result = self.embedder.embed(texts)
         self.store.write(path, {"vectors": result.vectors, "usage": asdict(result.usage)})
         return result
+
+
+def provider_clients(
+    cache: Path | None = None,
+    *,
+    make_llm: Callable[[str], Llm] = llm_from_env,
+    make_embedder: Callable[[str], Embedder] = embedder_from_env,
+) -> tuple[Llm, Llm, Embedder, str, str]:
+    """Build `(extraction, reasoning, embedder, extraction_model, reasoning_model)` from env,
+    failing before any provider call if a model lacks a price or similarity threshold."""
+    model = os.environ["LLM_REASONING_MODEL"]
+    extraction_model = os.environ["LLM_EXTRACTION_MODEL"]
+    for name in (model, extraction_model):
+        if price(name) is None:  # before any call, so no spend goes unpriced
+            sys.exit(f"No price for model {name} in smart_ats_scoring.pricing.PRICES.")
+    try:
+        # Refuses a model with no price or no similarity threshold.
+        embedder = make_embedder(os.environ["EMBEDDING_MODEL"])
+    except LookupError as e:
+        sys.exit(f"{e}.")
+    extraction = make_llm(extraction_model)
+    reasoning = make_llm(model)
+    if cache:
+        extraction = CachedLlm(extraction, cache, extraction_model)
+        reasoning = CachedLlm(reasoning, cache, model)
+        embedder = CachedEmbedder(embedder, cache)
+    return extraction, reasoning, embedder, extraction_model, model
