@@ -26,7 +26,11 @@ export type JobActivityAction =
   | "job.scoring_run_started"
   | "job.interview_questions_requested"
   | "job.rediscovery_scoring_started"
-  | "job.rediscovery_score_retried";
+  | "job.rediscovery_score_retried"
+  | "job.campaign_started"
+  | "job.campaign_checkpoint_reached"
+  | "job.campaign_cancelled"
+  | "job.campaign_failed";
 
 export type ApplicationActivityAction =
   | "application.created"
@@ -193,6 +197,23 @@ export function formatActivity(
     }
     case "job.rediscovery_score_retried":
       return t("job.rediscoveryScoreRetried", { actor });
+    case "job.campaign_started": {
+      const target = Number(entry.after?.target_count ?? 0);
+      return t("job.campaignStarted", { actor, target });
+    }
+    case "job.campaign_checkpoint_reached": {
+      if (entry.after?.escalation) {
+        return t("job.campaignEscalated", { actor });
+      }
+      const count = Number(entry.after?.proposal_count ?? 0);
+      return t("job.campaignCheckpointReached", { actor, count });
+    }
+    case "job.campaign_cancelled":
+      return t("job.campaignCancelled", { actor });
+    case "job.campaign_failed": {
+      const error = String(entry.after?.error_code ?? "FAILED");
+      return t("job.campaignFailed", { actor, error });
+    }
     case "application.created": {
       const sourceKey = String(entry.after?.source ?? "UPLOAD") as Source;
       const stageKey = String(entry.after?.stage ?? "APPLIED") as Stage;

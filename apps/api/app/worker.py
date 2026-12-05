@@ -15,6 +15,7 @@ celery_app = Celery(
     broker=os.environ["REDIS_URL"],
     include=[
         "app.apply",
+        "app.campaigns",
         "app.emails",
         "app.jobs",
         "app.rediscovery",

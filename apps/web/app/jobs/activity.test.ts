@@ -464,3 +464,51 @@ test("formats Rediscovery scoring Audit Log actions in Vietnamese and English", 
   );
   expect(render(retried, "en")).toBe("Nguyễn Văn An retried Rediscovery scoring for a candidate.");
 });
+
+test("formats Campaign Job actions in Vietnamese and English", () => {
+  const started = makeEntry("job.campaign_started", { after: { target_count: 5 } });
+  expect(render(started, "vi")).toBe(
+    "Nguyễn Văn An đã khởi chạy Campaign Smart Recruitment Agent (mục tiêu: 5).",
+  );
+  expect(render(started, "en")).toBe(
+    "Nguyễn Văn An started a Smart Recruitment Agent Campaign (target: 5).",
+  );
+
+  const checkpoint = makeEntry("job.campaign_checkpoint_reached", {
+    actor_type: "AGENT",
+    actor: USER_ACTOR,
+    after: { proposal_count: 3, escalation: false },
+  });
+  expect(render(checkpoint, "vi")).toBe(
+    "Agent (Nguyễn Văn An) đã dừng Campaign tại Checkpoint (3 đề xuất).",
+  );
+  expect(render(checkpoint, "en")).toBe(
+    "Agent (Nguyễn Văn An) paused the Campaign at Checkpoint (3 proposals).",
+  );
+
+  const escalated = makeEntry("job.campaign_checkpoint_reached", {
+    actor_type: "AGENT",
+    actor: USER_ACTOR,
+    after: { proposal_count: 0, escalation: true },
+  });
+  expect(render(escalated, "vi")).toBe(
+    "Agent (Nguyễn Văn An) đã dừng Campaign tại Checkpoint (Escalation).",
+  );
+  expect(render(escalated, "en")).toBe(
+    "Agent (Nguyễn Văn An) paused the Campaign at Checkpoint (Escalation).",
+  );
+
+  const cancelled = makeEntry("job.campaign_cancelled");
+  expect(render(cancelled, "vi")).toBe("Nguyễn Văn An đã hủy Campaign.");
+  expect(render(cancelled, "en")).toBe("Nguyễn Văn An cancelled the Campaign.");
+
+  const failed = makeEntry("job.campaign_failed", {
+    actor_type: "SYSTEM",
+    actor: null,
+    after: { error_code: "COST_CAP_EXCEEDED" },
+  });
+  expect(render(failed, "vi")).toBe("Hệ thống đã dừng Campaign do lỗi (COST_CAP_EXCEEDED).");
+  expect(render(failed, "en")).toBe(
+    "System stopped the Campaign with an error (COST_CAP_EXCEEDED).",
+  );
+});

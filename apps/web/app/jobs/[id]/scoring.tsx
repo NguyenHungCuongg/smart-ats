@@ -727,7 +727,7 @@ export function ScoreBreakdown({ score }: { score: ScoreDetails }) {
   );
 }
 
-function InterviewQuestionsSection({
+export function InterviewQuestionsSection({
   name,
   questionSet,
   generating,

@@ -36,6 +36,7 @@ def test_check_loads_every_task_module_itself() -> None:
     assert out.stdout.strip() == str(
         [
             "apply.parse_cv",
+            "campaigns.run_campaign",
             "emails.send_email",
             "jobs.parse",
             "rediscovery.score_candidate",

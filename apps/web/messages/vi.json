@@ -659,7 +659,12 @@
       "scoringRunStarted": "{actor} đã khởi chạy Scoring Run cho {count} Application.",
       "interviewQuestionsRequested": "{actor} đã yêu cầu sinh câu hỏi phỏng vấn cho {count} Application.",
       "rediscoveryScoringStarted": "{actor} đã khởi chạy chấm điểm Rediscovery cho {count} ứng viên (Top {topK}).",
-      "rediscoveryScoreRetried": "{actor} đã chạy lại chấm điểm Rediscovery cho một ứng viên."
+      "rediscoveryScoreRetried": "{actor} đã chạy lại chấm điểm Rediscovery cho một ứng viên.",
+      "campaignStarted": "{actor} đã khởi chạy Campaign Smart Recruitment Agent (mục tiêu: {target}).",
+      "campaignCheckpointReached": "{actor} đã dừng Campaign tại Checkpoint ({count} đề xuất).",
+      "campaignEscalated": "{actor} đã dừng Campaign tại Checkpoint (Escalation).",
+      "campaignCancelled": "{actor} đã hủy Campaign.",
+      "campaignFailed": "{actor} đã dừng Campaign do lỗi ({error})."
     },
     "application": {
       "created": "{actor} đã tạo Application ({source}, Stage {stage}).",
@@ -721,5 +726,97 @@
     "noPages": "Tài khoản Facebook này không quản lý bất kỳ Facebook Page nào.",
     "oauthFailed": "Kết nối Facebook thất bại. Vui lòng thử lại.",
     "invalidSelection": "Lựa chọn Page đã hết hạn hoặc không hợp lệ. Vui lòng kết nối lại."
+  },
+  "campaign": {
+    "title": "Smart Recruitment Agent",
+    "description": "Khởi tạo Campaign từ mô tả mục tiêu để Agent tự động chạy các bước sàng lọc còn thiếu và dừng tại Checkpoint chờ quyết định. Không có Stage, email hay tiêu chí đã xác nhận nào bị thay đổi trước khi bạn phê duyệt.",
+    "archivedNote": "Job đã lưu trữ nên không thể tạo Campaign mới.",
+    "empty": "Job này chưa có Campaign nào.",
+    "briefLabel": "Campaign Brief",
+    "briefPlaceholder": "Mô tả yêu cầu sàng lọc cho vị trí này (vd: ưu tiên ứng viên mạnh Python và PostgreSQL)…",
+    "targetLabel": "Số lượng mục tiêu",
+    "costCapLabel": "Trần chi phí (USD)",
+    "start": "Chạy Campaign",
+    "starting": "Đang khởi chạy…",
+    "startNew": "Tạo Campaign mới",
+    "cancel": "Hủy Campaign",
+    "cancelling": "Đang hủy…",
+    "costSummary": "Chi phí AI: ${spent} / ${cap}",
+    "targetSummary": "Mục tiêu: {count}",
+    "progressLabel": "Tiến độ Campaign",
+    "phase": {
+      "PLANNING": "Lập kế hoạch",
+      "EXECUTING": "Đang thực thi",
+      "REFLECTING": "Đang phản tư",
+      "AWAITING_DECISION": "Checkpoint"
+    },
+    "status": {
+      "PLANNING": "Đang lập kế hoạch",
+      "EXECUTING": "Đang thực thi",
+      "REFLECTING": "Đang phản tư",
+      "AWAITING_DECISION": "Chờ quyết định",
+      "APPROVED": "Đã phê duyệt",
+      "REJECTED": "Đã từ chối",
+      "FAILED": "Thất bại",
+      "CANCELLED": "Đã hủy"
+    },
+    "logTitle": "Nhật ký lập luận",
+    "logEmpty": "Đang chờ bước đầu tiên của Agent…",
+    "eventType": {
+      "PLAN": "Kế hoạch",
+      "TOOL_CALL": "Gọi công cụ",
+      "TOOL_RESULT": "Kết quả công cụ",
+      "REFLECTION": "Phản tư",
+      "CHECKPOINT": "Checkpoint",
+      "DECISION": "Quyết định",
+      "ERROR": "Lỗi"
+    },
+    "tool": {
+      "get_campaign_context": "Đọc ngữ cảnh Job",
+      "parse_job": "Phân tích criteria JD",
+      "parse_pending_cvs": "Phân tích CV đang chờ",
+      "run_scoring": "Chấm điểm Application",
+      "draft_shortlist": "Lập danh sách đề xuất Shortlist",
+      "generate_interview_questions": "Sinh câu hỏi phỏng vấn STAR",
+      "request_checkpoint": "Dừng tại Checkpoint"
+    },
+    "checkpointTitle": "Checkpoint — Chờ quyết định của Recruiter",
+    "checkpointNote": "Chưa có dữ liệu tuyển dụng nào bị thay đổi trong ATS. Hãy xem xét danh sách đề xuất Shortlist, Fit-Gap Report và câu hỏi phỏng vấn STAR bên dưới.",
+    "escalationTitle": "Escalation — Chưa đạt số lượng mục tiêu",
+    "shortlistTitle": "Danh sách đề xuất Shortlist ({count})",
+    "shortlistEmpty": "Không có ứng viên nào được đề xuất tại Checkpoint này.",
+    "qualifiedBadge": "Đạt chuẩn",
+    "notQualifiedBadge": "Dưới ngưỡng",
+    "unnamed": "Chưa rõ tên",
+    "scoreTotal": "Tổng điểm",
+    "scoreTechnical": "Technical",
+    "scoreSoftSkills": "Soft Skills",
+    "scoreExperience": "Experience",
+    "scoreCoverage": "Must-have",
+    "anomaliesWarning": "Bất thường CV ({count})",
+    "viewReportAndQuestions": "Xem Fit-Gap Report & câu hỏi STAR",
+    "cancelledBanner": "Campaign đã được hủy. Dữ liệu tuyển dụng không bị thay đổi.",
+    "failedBanner": "Campaign đã dừng: {reason}",
+    "errorCode": {
+      "COST_CAP_EXCEEDED": "Đã chạm trần chi phí của Campaign.",
+      "AI_BUDGET_EXCEEDED": "Đã vượt ngân sách AI tháng của Workspace.",
+      "TIME_BUDGET_EXCEEDED": "Campaign vượt giới hạn 15 phút thời gian máy mỗi lượt.",
+      "LLM_UNAVAILABLE": "Dịch vụ AI tạm thời không khả dụng sau các lượt thử lại.",
+      "UNPRICED_MODEL": "Model AI chưa có cấu hình giá hoặc ngưỡng embedding.",
+      "STUCK": "Tác vụ Campaign bị treo quá ngưỡng quy định.",
+      "PLAN_FAILED": "Agent không tạo được kế hoạch thực thi hợp lệ."
+    },
+    "errorCodeFallback": "Đã xảy ra lỗi ngoài dự kiến ({code}).",
+    "startError": {
+      "budgetExceeded": "Đã hết ngân sách AI tháng nên không thể khởi chạy Campaign.",
+      "conflict": "Job này đang có một Campaign chưa kết thúc hoặc đã lưu trữ.",
+      "unpricedModel": "Model AI chưa có đủ cấu hình giá và ngưỡng embedding.",
+      "invalid": "Kiểm tra lại Campaign Brief, số lượng mục tiêu (1–50) và trần chi phí.",
+      "failed": "Không thể khởi chạy Campaign. Vui lòng thử lại."
+    },
+    "cancelError": {
+      "conflict": "Campaign này đã kết thúc trước đó.",
+      "failed": "Không thể hủy Campaign. Vui lòng thử lại."
+    }
   }
 }

@@ -659,7 +659,12 @@
       "scoringRunStarted": "{actor} started a Scoring Run for {count, plural, one {# Application} other {# Applications}}.",
       "interviewQuestionsRequested": "{actor} requested interview questions for {count, plural, one {# Application} other {# Applications}}.",
       "rediscoveryScoringStarted": "{actor} started Rediscovery scoring for {count, plural, one {# candidate} other {# candidates}} (Top {topK}).",
-      "rediscoveryScoreRetried": "{actor} retried Rediscovery scoring for a candidate."
+      "rediscoveryScoreRetried": "{actor} retried Rediscovery scoring for a candidate.",
+      "campaignStarted": "{actor} started a Smart Recruitment Agent Campaign (target: {target}).",
+      "campaignCheckpointReached": "{actor} paused the Campaign at Checkpoint ({count, plural, one {# proposal} other {# proposals}}).",
+      "campaignEscalated": "{actor} paused the Campaign at Checkpoint (Escalation).",
+      "campaignCancelled": "{actor} cancelled the Campaign.",
+      "campaignFailed": "{actor} stopped the Campaign with an error ({error})."
     },
     "application": {
       "created": "{actor} created the Application ({source}, Stage {stage}).",
@@ -721,5 +726,97 @@
     "noPages": "This Facebook account does not manage any Facebook Pages.",
     "oauthFailed": "Facebook connection failed. Please try again.",
     "invalidSelection": "Page selection has expired or is invalid. Please try connecting again."
+  },
+  "campaign": {
+    "title": "Smart Recruitment Agent",
+    "description": "Start a Campaign from a brief so the Agent runs missing screening steps and stops at a Checkpoint for your decision. No Application stages, emails, or confirmed criteria change before you decide.",
+    "archivedNote": "This Job is archived, so new Campaigns cannot be started.",
+    "empty": "No Campaign has been run for this Job yet.",
+    "briefLabel": "Campaign Brief",
+    "briefPlaceholder": "Describe the ideal shortlist for this role (e.g. prioritize hands-on Python & PostgreSQL experience)…",
+    "targetLabel": "Target shortlist count",
+    "costCapLabel": "Cost cap (USD)",
+    "start": "Start Campaign",
+    "starting": "Starting…",
+    "startNew": "Start new Campaign",
+    "cancel": "Cancel",
+    "cancelling": "Cancelling…",
+    "costSummary": "AI cost: ${spent} / ${cap}",
+    "targetSummary": "Target: {count}",
+    "progressLabel": "Campaign progress",
+    "phase": {
+      "PLANNING": "Planning",
+      "EXECUTING": "Executing",
+      "REFLECTING": "Reflecting",
+      "AWAITING_DECISION": "Checkpoint"
+    },
+    "status": {
+      "PLANNING": "Planning",
+      "EXECUTING": "Executing",
+      "REFLECTING": "Reflecting",
+      "AWAITING_DECISION": "Awaiting decision",
+      "APPROVED": "Approved",
+      "REJECTED": "Rejected",
+      "FAILED": "Failed",
+      "CANCELLED": "Cancelled"
+    },
+    "logTitle": "Reasoning log",
+    "logEmpty": "Waiting for the first Agent step…",
+    "eventType": {
+      "PLAN": "Plan",
+      "TOOL_CALL": "Tool call",
+      "TOOL_RESULT": "Tool result",
+      "REFLECTION": "Reflection",
+      "CHECKPOINT": "Checkpoint",
+      "DECISION": "Decision",
+      "ERROR": "Error"
+    },
+    "tool": {
+      "get_campaign_context": "Inspect Job context",
+      "parse_job": "Parse JD criteria",
+      "parse_pending_cvs": "Parse pending CVs",
+      "run_scoring": "Score Applications",
+      "draft_shortlist": "Draft Shortlist",
+      "generate_interview_questions": "Generate STAR questions",
+      "request_checkpoint": "Request Checkpoint"
+    },
+    "checkpointTitle": "Checkpoint — Awaiting Recruiter Decision",
+    "checkpointNote": "Nothing in the ATS has been changed yet. Review the proposed Shortlist, Fit-Gap Reports, and STAR interview questions below.",
+    "escalationTitle": "Escalation — Target not met",
+    "shortlistTitle": "Proposed Shortlist ({count})",
+    "shortlistEmpty": "No Shortlist proposals were generated at this Checkpoint.",
+    "qualifiedBadge": "Qualified",
+    "notQualifiedBadge": "Below threshold",
+    "unnamed": "Name unknown",
+    "scoreTotal": "Total",
+    "scoreTechnical": "Technical",
+    "scoreSoftSkills": "Soft Skills",
+    "scoreExperience": "Experience",
+    "scoreCoverage": "Must-have",
+    "anomaliesWarning": "CV anomalies ({count})",
+    "viewReportAndQuestions": "View Fit-Gap Report & STAR questions",
+    "cancelledBanner": "This Campaign was cancelled. No recruitment data was modified.",
+    "failedBanner": "The Campaign stopped: {reason}",
+    "errorCode": {
+      "COST_CAP_EXCEEDED": "Campaign cost cap was reached.",
+      "AI_BUDGET_EXCEEDED": "Monthly Workspace AI budget was exceeded.",
+      "TIME_BUDGET_EXCEEDED": "Campaign exceeded the 15-minute machine time limit.",
+      "LLM_UNAVAILABLE": "The AI service was temporarily unavailable after retries.",
+      "UNPRICED_MODEL": "Configured AI model is missing a ledger price or embedding threshold.",
+      "STUCK": "The Campaign task timed out without completing.",
+      "PLAN_FAILED": "The Agent could not produce a valid execution plan."
+    },
+    "errorCodeFallback": "An unexpected error occurred ({code}).",
+    "startError": {
+      "budgetExceeded": "Monthly AI budget has been reached, so the Campaign was not started.",
+      "conflict": "A Campaign is already active on this Job, or the Job is archived.",
+      "unpricedModel": "AI models are not configured with prices and embedding thresholds yet.",
+      "invalid": "Check the Campaign Brief, target count (1–50), and cost cap.",
+      "failed": "Could not start the Campaign. Please try again."
+    },
+    "cancelError": {
+      "conflict": "This Campaign has already finished.",
+      "failed": "Could not cancel the Campaign. Please try again."
+    }
   }
 }

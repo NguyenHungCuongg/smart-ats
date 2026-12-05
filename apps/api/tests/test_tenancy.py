@@ -239,6 +239,19 @@ TENANT_TABLES = {
         " url, body, posted_by, posted_at) VALUES (:channel_posts, :t, :jobs, 'FACEBOOK_PAGE',"
         " 'ext-page-1', 'post-1', 'https://www.facebook.com/post-1', 'body text', :users, now())"
     ),
+    "campaigns": (
+        "INSERT INTO campaigns (id, tenant_id, job_id, brief, target_count, status, cost_cap_usd,"
+        " attempts, enqueued_at, created_by) VALUES (:campaigns, :t, :jobs, 'Shortlist top 5',"
+        " 5, 'PLANNING', 2.00, 1, now(), :users)"
+    ),
+    "campaign_events": (
+        "INSERT INTO campaign_events (id, tenant_id, campaign_id, seq, type, payload)"
+        " VALUES (:campaign_events, :t, :campaigns, 1, 'PLAN', '{}')"
+    ),
+    "campaign_proposals": (
+        "INSERT INTO campaign_proposals (id, tenant_id, campaign_id, kind, application_id, payload)"
+        " VALUES (:campaign_proposals, :t, :campaigns, 'SHORTLIST', :applications, '{}')"
+    ),
 }
 
 
@@ -392,6 +405,22 @@ def test_app_role_owns_nothing_and_cannot_bypass_rls() -> None:
     ],
 )
 def test_audit_logs_is_append_only_for_ats_app(tenant_with_rows: uuid.UUID, statement: str) -> None:
+    with pytest.raises(ProgrammingError) as exc, tenant_session(tenant_with_rows) as session:
+        session.execute(text(statement))
+    assert isinstance(exc.value.orig, psycopg.errors.InsufficientPrivilege)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "UPDATE campaign_events SET type = 'ERROR'",
+        "DELETE FROM campaign_events",
+        "TRUNCATE campaign_events",
+    ],
+)
+def test_campaign_events_is_append_only_for_ats_app(
+    tenant_with_rows: uuid.UUID, statement: str
+) -> None:
     with pytest.raises(ProgrammingError) as exc, tenant_session(tenant_with_rows) as session:
         session.execute(text(statement))
     assert isinstance(exc.value.orig, psycopg.errors.InsufficientPrivilege)
