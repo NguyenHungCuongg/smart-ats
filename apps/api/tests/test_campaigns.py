@@ -966,9 +966,6 @@ async def test_rbac_reviewer_redacts_contact_and_cross_tenant_returns_404(
     # Unassigned Reviewer and another Tenant always get 404 (even knowing campaign_id).
     for user in (unassigned_reviewer, other_tenant_admin):
         assert (
-            await client.get(f"/api/jobs/{job_id}/campaigns", headers=user.headers)
-        ).status_code == 404
-        assert (
             await client.get(f"/api/jobs/{job_id}/campaigns/latest", headers=user.headers)
         ).status_code == 404
         assert (

@@ -47,6 +47,7 @@ from smart_ats_scoring.interview_questions import (
     generate_interview_questions as generate_questions,
 )
 from smart_ats_scoring.llm import UnusableResponse, is_transient_error, llm_from_env
+from smart_ats_scoring.pricing import cost as usage_cost
 from smart_ats_scoring.scoring import PROMPT_VERSION, RUBRIC_VERSION
 from smart_ats_scoring.whatif import is_qualified
 
@@ -175,12 +176,11 @@ class CampaignState(TypedDict):
     executed: list[dict[str, Any]]
     scoring_run_id: str | None
     qualified_count: int
-    rediscovery_candidate_ids: list[str]
-    what_if_suggestions: list[dict[str, Any]]
     draft_shortlist_application_ids: list[str]
 
     reflection_count: int
     revision_count: int
+    escalation_code: str | None
     escalation_reason: str | None
     stop_status: str | None
     error_code: str | None
@@ -664,6 +664,8 @@ def _check_guardrails(
     cost_cap_usd: Decimal,
     started_monotonic: float,
     planned_calls: Mapping[usage.FeatureName, int],
+    *,
+    extra_spent_usd: Decimal = Decimal(0),
 ) -> tuple[str | None, str | None]:
     """Return (stop_status, error_code) if the turn must halt, else (None, None)."""
     with tenant_session(tenant_id) as session:
@@ -687,7 +689,7 @@ def _check_guardrails(
             )
             return "FAILED", "TIME_BUDGET_EXCEEDED"
 
-        spent = _campaign_cost_sync(session, campaign_id)
+        spent = _campaign_cost_sync(session, campaign_id) + extra_spent_usd
         estimated = (
             usage.estimate_cost_sync(session, planned_calls) if planned_calls else Decimal(0)
         )
@@ -870,13 +872,21 @@ def _tool_parse_pending_cvs(
     parsed_count = 0
     failed_count = 0
     usage_ids: list[str] = []
+    in_flight_cost = Decimal(0)
 
     for cv_id in cv_ids:
         planned: dict[usage.FeatureName, int] = {"CV_PARSE": 1}
         if rediscovery.configured_embedding_model() is not None:
             planned["EMBEDDING"] = 1
         stop, err = _check_guardrails(
-            tenant_id, campaign_id, job_id, created_by, cost_cap_usd, started_monotonic, planned
+            tenant_id,
+            campaign_id,
+            job_id,
+            created_by,
+            cost_cap_usd,
+            started_monotonic,
+            planned,
+            extra_spent_usd=in_flight_cost,
         )
         if stop is not None:
             return (
@@ -944,6 +954,7 @@ def _tool_parse_pending_cvs(
                     file_session, created_by, "CV_PARSE", parsed.usage, "cv_document", cv_id
                 )
                 usage_ids.append(str(uid))
+                in_flight_cost += usage_cost(parsed.usage)
                 if embedded_result is not None:
                     euid = usage.record_id(
                         file_session,
@@ -954,6 +965,7 @@ def _tool_parse_pending_cvs(
                         cv_id,
                     )
                     usage_ids.append(str(euid))
+                    in_flight_cost += usage_cost(embedded_result.usage)
                 parsed_count += 1
             except TaskPredicate:
                 raise
@@ -975,6 +987,7 @@ def _tool_parse_pending_cvs(
                             file_session, created_by, "CV_PARSE", e.usage, "cv_document", cv_id
                         )
                         usage_ids.append(str(uid))
+                        in_flight_cost += usage_cost(e.usage)
                     file_session.execute(
                         text("UPDATE cv_documents SET parse_status = 'FAILED' WHERE id = :id"),
                         {"id": cv_id},
@@ -1120,6 +1133,27 @@ def _tool_run_scoring(
             after={"scoring_run_id": str(run_id), "application_count": len(to_score)},
         )
 
+    def _cleanup_pending_scores(reason_code: str) -> None:
+        with tenant_session(tenant_id) as cleanup_session:
+            pending_rows = cleanup_session.execute(
+                text(
+                    "SELECT id, application_id FROM score_results"
+                    " WHERE scoring_run_id = :run_id AND status = 'PENDING'"
+                    " FOR UPDATE"
+                ),
+                {"run_id": run_id},
+            ).all()
+            for pending in pending_rows:
+                scoring_runs.fail_result(
+                    cleanup_session,
+                    pending.id,
+                    created_by,
+                    job_id,
+                    str(run_id),
+                    str(pending.application_id),
+                    reason_code,
+                )
+
     scored_count = 0
     failed_count = 0
     for app_row in to_score:
@@ -1133,26 +1167,7 @@ def _tool_run_scoring(
             {"SCORING": 1, "EMBEDDING": 1},
         )
         if stop is not None:
-            # Mark any remaining PENDING rows of this run as FAILED so the run doesn't stay RUNNING.
-            with tenant_session(tenant_id) as cleanup_session:
-                pending_rows = cleanup_session.execute(
-                    text(
-                        "SELECT id, application_id FROM score_results"
-                        " WHERE scoring_run_id = :run_id AND status = 'PENDING'"
-                        " FOR UPDATE"
-                    ),
-                    {"run_id": run_id},
-                ).all()
-                for pending in pending_rows:
-                    scoring_runs.fail_result(
-                        cleanup_session,
-                        pending.id,
-                        created_by,
-                        job_id,
-                        str(run_id),
-                        str(pending.application_id),
-                        err or "CANCELLED",
-                    )
+            _cleanup_pending_scores(err or "CANCELLED")
             return (
                 {
                     "status": stop,
@@ -1165,75 +1180,79 @@ def _tool_run_scoring(
                 str(run_id),
             )
 
-        with tenant_session(tenant_id) as item_session:
-            row = item_session.execute(
-                text(
-                    "SELECT s.id, r.job_id, r.criteria_snapshot, r.weights, r.model,"
-                    "  r.embedding_model, r.created_at AS run_created_at, r.created_by,"
-                    "  d.parsed_profile, d.storage_key AS cv_key, j.jd_document_key AS jd_key"
-                    " FROM score_results s JOIN scoring_runs r ON r.id = s.scoring_run_id"
-                    "  JOIN cv_documents d ON d.id = s.cv_document_id"
-                    "  JOIN jobs j ON j.id = r.job_id"
-                    " WHERE s.scoring_run_id = :run_id AND s.application_id = :application_id"
-                    "  AND s.status = 'PENDING' FOR UPDATE OF s"
-                ),
-                {"run_id": run_id, "application_id": app_row.id},
-            ).one_or_none()
-            if row is None:
-                continue
-            result, error = scoring_runs.execute_scoring_call(
-                item_session,
-                tenant_id,
-                row,
-                as_of=row.run_created_at.date(),
-                ref_type="score_result",
-                llm_factory=llm_from_env,
-                embedder_factory=embedder_from_env,
-            )
-            if error is None and result is not None:
-                item_session.execute(
+        try:
+            with tenant_session(tenant_id) as item_session:
+                row = item_session.execute(
                     text(
-                        "UPDATE score_results SET status = 'SCORED',"
-                        "  technical_score = :technical, soft_skills_score = :soft_skills,"
-                        "  experience_score = :experience, total_score = :total,"
-                        "  must_have_coverage = :coverage,"
-                        "  must_have_detail = CAST(:detail AS jsonb),"
-                        "  experience_detail = CAST(:timeline AS jsonb),"
-                        "  rubric_grades = CAST(:rubric AS jsonb),"
-                        "  fit_gap_report = CAST(:report AS jsonb), grounding_rate = :grounding,"
-                        "  error_code = NULL"
-                        " WHERE id = :id"
+                        "SELECT s.id, r.job_id, r.criteria_snapshot, r.weights, r.model,"
+                        "  r.embedding_model, r.created_at AS run_created_at, r.created_by,"
+                        "  d.parsed_profile, d.storage_key AS cv_key, j.jd_document_key AS jd_key"
+                        " FROM score_results s JOIN scoring_runs r ON r.id = s.scoring_run_id"
+                        "  JOIN cv_documents d ON d.id = s.cv_document_id"
+                        "  JOIN jobs j ON j.id = r.job_id"
+                        " WHERE s.scoring_run_id = :run_id AND s.application_id = :application_id"
+                        "  AND s.status = 'PENDING' FOR UPDATE OF s"
                     ),
-                    scoring_runs.scored_update_params(row.id, result),
-                )
-                audit.record(
+                    {"run_id": run_id, "application_id": app_row.id},
+                ).one_or_none()
+                if row is None:
+                    continue
+                result, error = scoring_runs.execute_scoring_call(
                     item_session,
-                    actor_type="SYSTEM",
-                    campaign_id=campaign_id,
-                    action="application.scored",
-                    entity_id=app_row.id,
-                    before={"status": "PENDING"},
-                    after={
-                        "scoring_run_id": str(run_id),
-                        "status": "SCORED",
-                        "total_score": result.total,
-                    },
+                    tenant_id,
+                    row,
+                    as_of=row.run_created_at.date(),
+                    ref_type="score_result",
+                    llm_factory=llm_from_env,
+                    embedder_factory=embedder_from_env,
                 )
-                scoring_runs._finished(
-                    item_session, created_by, job_id, str(run_id), str(app_row.id), "SCORED"
-                )
-                scored_count += 1
-            else:
-                scoring_runs.fail_result(
-                    item_session,
-                    row.id,
-                    created_by,
-                    job_id,
-                    str(run_id),
-                    str(app_row.id),
-                    error or "SCORING_FAILED",
-                )
-                failed_count += 1
+                if error is None and result is not None:
+                    item_session.execute(
+                        text(
+                            "UPDATE score_results SET status = 'SCORED',"
+                            "  technical_score = :technical, soft_skills_score = :soft_skills,"
+                            "  experience_score = :experience, total_score = :total,"
+                            "  must_have_coverage = :coverage,"
+                            "  must_have_detail = CAST(:detail AS jsonb),"
+                            "  experience_detail = CAST(:timeline AS jsonb),"
+                            "  rubric_grades = CAST(:rubric AS jsonb),"
+                            "  fit_gap_report = CAST(:report AS jsonb),"
+                            "  grounding_rate = :grounding, error_code = NULL"
+                            " WHERE id = :id"
+                        ),
+                        scoring_runs.scored_update_params(row.id, result),
+                    )
+                    audit.record(
+                        item_session,
+                        actor_type="SYSTEM",
+                        campaign_id=campaign_id,
+                        action="application.scored",
+                        entity_id=app_row.id,
+                        before={"status": "PENDING"},
+                        after={
+                            "scoring_run_id": str(run_id),
+                            "status": "SCORED",
+                            "total_score": result.total,
+                        },
+                    )
+                    scoring_runs._finished(
+                        item_session, created_by, job_id, str(run_id), str(app_row.id), "SCORED"
+                    )
+                    scored_count += 1
+                else:
+                    scoring_runs.fail_result(
+                        item_session,
+                        row.id,
+                        created_by,
+                        job_id,
+                        str(run_id),
+                        str(app_row.id),
+                        error or "SCORING_FAILED",
+                    )
+                    failed_count += 1
+        except TaskPredicate:
+            _cleanup_pending_scores("LLM_UNAVAILABLE")
+            raise
 
     return (
         {
@@ -1407,9 +1426,33 @@ def _tool_generate_interview_questions(
                 after={"scoring_run_id": str(run_id), "application_count": count},
             )
 
+    def _cleanup_pending_questions(reason_code: str) -> None:
+        with tenant_session(tenant_id) as cleanup_session:
+            pending_q = cleanup_session.execute(
+                text(
+                    "SELECT q.id, s.scoring_run_id, s.application_id"
+                    " FROM interview_question_sets q"
+                    " JOIN score_results s ON s.id = q.score_result_id"
+                    " WHERE q.score_result_id = ANY(:ids) AND q.status = 'PENDING'"
+                    " FOR UPDATE OF q"
+                ),
+                {"ids": score_result_ids},
+            ).all()
+            for pq in pending_q:
+                scoring_runs.fail_interview_questions(
+                    cleanup_session,
+                    pq.id,
+                    created_by,
+                    job_id,
+                    pq.scoring_run_id,
+                    pq.application_id,
+                    reason_code,
+                )
+
     generated_count = 0
     failed_count = 0
     usage_ids: list[str] = []
+    in_flight_cost = Decimal(0)
 
     for sr_id in score_result_ids:
         stop, err = _check_guardrails(
@@ -1420,29 +1463,10 @@ def _tool_generate_interview_questions(
             cost_cap_usd,
             started_monotonic,
             {"INTERVIEW_Q": 1},
+            extra_spent_usd=in_flight_cost,
         )
         if stop is not None:
-            with tenant_session(tenant_id) as cleanup_session:
-                pending_q = cleanup_session.execute(
-                    text(
-                        "SELECT q.id, s.scoring_run_id, s.application_id"
-                        " FROM interview_question_sets q"
-                        " JOIN score_results s ON s.id = q.score_result_id"
-                        " WHERE q.score_result_id = ANY(:ids) AND q.status = 'PENDING'"
-                        " FOR UPDATE OF q"
-                    ),
-                    {"ids": score_result_ids},
-                ).all()
-                for pq in pending_q:
-                    scoring_runs.fail_interview_questions(
-                        cleanup_session,
-                        pq.id,
-                        created_by,
-                        job_id,
-                        pq.scoring_run_id,
-                        pq.application_id,
-                        err or "CANCELLED",
-                    )
+            _cleanup_pending_questions(err or "CANCELLED")
             return (
                 {
                     "status": stop,
@@ -1454,121 +1478,127 @@ def _tool_generate_interview_questions(
                 err,
             )
 
-        with tenant_session(tenant_id) as item_session:
-            row = item_session.execute(
-                text(
-                    "SELECT q.id, q.score_result_id, q.model, q.created_by,"
-                    "  s.scoring_run_id, s.application_id, s.fit_gap_report, s.rubric_grades,"
-                    "  r.job_id, r.criteria_snapshot,"
-                    "  d.blind_profile, d.parsed_profile"
-                    " FROM interview_question_sets q"
-                    " JOIN score_results s ON s.id = q.score_result_id"
-                    " JOIN scoring_runs r ON r.id = s.scoring_run_id"
-                    " JOIN cv_documents d ON d.id = s.cv_document_id"
-                    " WHERE q.score_result_id = :sr_id AND q.status = 'PENDING'"
-                    " FOR UPDATE OF q"
-                ),
-                {"sr_id": sr_id},
-            ).one_or_none()
-            if row is None:
-                continue
-            profile = row.blind_profile if row.blind_profile is not None else row.parsed_profile
-            error_code = None
-            generated = None
-            if profile is None or row.fit_gap_report is None:
-                error_code = "QUESTION_GEN_FAILED"
-            else:
-                try:
-                    llm = llm_from_env(row.model, max_retries=0)
-                    with ai.llm_call(item_session, tenant_id):
-                        generated = generate_questions(
-                            row.criteria_snapshot,
-                            profile,
-                            row.fit_gap_report,
-                            row.rubric_grades,
-                            llm,
-                        )
-                except TaskPredicate:
-                    raise
-                except Exception as e:
-                    if is_transient_error(e):
-                        error_code = ai.retry_transient_error(e)
-                    else:
-                        log.exception(
-                            "generating interview questions for %s failed in campaign %s",
-                            sr_id,
-                            campaign_id,
-                        )
-                        error_code = "QUESTION_GEN_FAILED"
-                        if isinstance(e, UnusableResponse):
-                            uid = usage.record_id(
-                                item_session,
-                                created_by,
-                                "INTERVIEW_Q",
-                                e.usage,
-                                "interview_question_set",
-                                row.id,
-                            )
-                            usage_ids.append(str(uid))
-
-            if error_code is None and generated is not None:
-                uid = usage.record_id(
-                    item_session,
-                    created_by,
-                    "INTERVIEW_Q",
-                    generated.usage,
-                    "interview_question_set",
-                    row.id,
-                )
-                usage_ids.append(str(uid))
-                item_session.execute(
+        try:
+            with tenant_session(tenant_id) as item_session:
+                row = item_session.execute(
                     text(
-                        "UPDATE interview_question_sets"
-                        " SET status = 'SUCCEEDED', questions = CAST(:questions AS jsonb),"
-                        "  model = :model, prompt_version = :prompt_version, error_code = NULL,"
-                        "  updated_at = now()"
-                        " WHERE id = :id"
+                        "SELECT q.id, q.score_result_id, q.model, q.created_by,"
+                        "  s.scoring_run_id, s.application_id, s.fit_gap_report, s.rubric_grades,"
+                        "  r.job_id, r.criteria_snapshot,"
+                        "  d.blind_profile, d.parsed_profile"
+                        " FROM interview_question_sets q"
+                        " JOIN score_results s ON s.id = q.score_result_id"
+                        " JOIN scoring_runs r ON r.id = s.scoring_run_id"
+                        " JOIN cv_documents d ON d.id = s.cv_document_id"
+                        " WHERE q.score_result_id = :sr_id AND q.status = 'PENDING'"
+                        " FOR UPDATE OF q"
                     ),
-                    {
-                        "id": row.id,
-                        "questions": json.dumps(generated.as_dicts(), ensure_ascii=False),
-                        "model": generated.model,
-                        "prompt_version": generated.prompt_version,
-                    },
-                )
-                audit.record(
-                    item_session,
-                    actor_type="SYSTEM",
-                    campaign_id=campaign_id,
-                    action="application.interview_questions_generated",
-                    entity_id=row.application_id,
-                    before={"status": "PENDING"},
-                    after={
-                        "scoring_run_id": str(row.scoring_run_id),
-                        "status": "SUCCEEDED",
-                        "question_count": len(generated.questions),
-                    },
-                )
-                scoring_runs._questions_finished(
-                    item_session,
-                    created_by,
-                    job_id,
-                    row.scoring_run_id,
-                    row.application_id,
-                    "SUCCEEDED",
-                )
-                generated_count += 1
-            else:
-                scoring_runs.fail_interview_questions(
-                    item_session,
-                    row.id,
-                    created_by,
-                    job_id,
-                    row.scoring_run_id,
-                    row.application_id,
-                    error_code or "QUESTION_GEN_FAILED",
-                )
-                failed_count += 1
+                    {"sr_id": sr_id},
+                ).one_or_none()
+                if row is None:
+                    continue
+                profile = row.blind_profile if row.blind_profile is not None else row.parsed_profile
+                error_code = None
+                generated = None
+                if profile is None or row.fit_gap_report is None:
+                    error_code = "QUESTION_GEN_FAILED"
+                else:
+                    try:
+                        llm = llm_from_env(row.model, max_retries=0)
+                        with ai.llm_call(item_session, tenant_id):
+                            generated = generate_questions(
+                                row.criteria_snapshot,
+                                profile,
+                                row.fit_gap_report,
+                                row.rubric_grades,
+                                llm,
+                            )
+                    except TaskPredicate:
+                        raise
+                    except Exception as e:
+                        if is_transient_error(e):
+                            error_code = ai.retry_transient_error(e)
+                        else:
+                            log.exception(
+                                "generating interview questions for %s failed in campaign %s",
+                                sr_id,
+                                campaign_id,
+                            )
+                            error_code = "QUESTION_GEN_FAILED"
+                            if isinstance(e, UnusableResponse):
+                                uid = usage.record_id(
+                                    item_session,
+                                    created_by,
+                                    "INTERVIEW_Q",
+                                    e.usage,
+                                    "interview_question_set",
+                                    row.id,
+                                )
+                                usage_ids.append(str(uid))
+                                in_flight_cost += usage_cost(e.usage)
+
+                if error_code is None and generated is not None:
+                    uid = usage.record_id(
+                        item_session,
+                        created_by,
+                        "INTERVIEW_Q",
+                        generated.usage,
+                        "interview_question_set",
+                        row.id,
+                    )
+                    usage_ids.append(str(uid))
+                    in_flight_cost += usage_cost(generated.usage)
+                    item_session.execute(
+                        text(
+                            "UPDATE interview_question_sets"
+                            " SET status = 'SUCCEEDED', questions = CAST(:questions AS jsonb),"
+                            "  model = :model, prompt_version = :prompt_version, error_code = NULL,"
+                            "  updated_at = now()"
+                            " WHERE id = :id"
+                        ),
+                        {
+                            "id": row.id,
+                            "questions": json.dumps(generated.as_dicts(), ensure_ascii=False),
+                            "model": generated.model,
+                            "prompt_version": generated.prompt_version,
+                        },
+                    )
+                    audit.record(
+                        item_session,
+                        actor_type="SYSTEM",
+                        campaign_id=campaign_id,
+                        action="application.interview_questions_generated",
+                        entity_id=row.application_id,
+                        before={"status": "PENDING"},
+                        after={
+                            "scoring_run_id": str(row.scoring_run_id),
+                            "status": "SUCCEEDED",
+                            "question_count": len(generated.questions),
+                        },
+                    )
+                    scoring_runs._questions_finished(
+                        item_session,
+                        created_by,
+                        job_id,
+                        row.scoring_run_id,
+                        row.application_id,
+                        "SUCCEEDED",
+                    )
+                    generated_count += 1
+                else:
+                    scoring_runs.fail_interview_questions(
+                        item_session,
+                        row.id,
+                        created_by,
+                        job_id,
+                        row.scoring_run_id,
+                        row.application_id,
+                        error_code or "QUESTION_GEN_FAILED",
+                    )
+                    failed_count += 1
+        except TaskPredicate:
+            _cleanup_pending_questions("LLM_UNAVAILABLE")
+            raise
 
     return (
         {
@@ -2009,6 +2039,7 @@ def _build_campaign_graph(started_monotonic: float) -> Any:
                 "executed": executed,
                 "draft_shortlist_application_ids": draft_ids,
                 "qualified_count": qualified_count,
+                "escalation_code": None,
                 "escalation_reason": None,
                 "plan": [],
             }
@@ -2030,6 +2061,7 @@ def _build_campaign_graph(started_monotonic: float) -> Any:
                         "qualified_count": 0,
                         "target_count": target_count,
                         "reflection_count": reflection_count,
+                        "escalation_code": "EMPTY_POOL",
                         "escalation_reason": reason,
                     },
                 )
@@ -2045,6 +2077,7 @@ def _build_campaign_graph(started_monotonic: float) -> Any:
                 "executed": executed,
                 "draft_shortlist_application_ids": [],
                 "qualified_count": 0,
+                "escalation_code": "EMPTY_POOL",
                 "escalation_reason": reason,
                 "plan": [],
             }
@@ -2110,11 +2143,13 @@ def _build_campaign_graph(started_monotonic: float) -> Any:
                     "error_code": q_err,
                 }
         if work_remains and reflection_count >= MAX_REFLECT_ROUNDS:
+            escalation_code = "MAX_REFLECT_ROUNDS"
             reason = (
                 f"Reached the maximum of {MAX_REFLECT_ROUNDS} reflection rounds with "
                 f"{qualified_count}/{target_count} qualified Applications."
             )
         else:
+            escalation_code = "INSUFFICIENT_QUALIFIED"
             reason = (
                 f"Evaluated all available active Applications and found only "
                 f"{qualified_count}/{target_count} qualified Applications."
@@ -2130,6 +2165,7 @@ def _build_campaign_graph(started_monotonic: float) -> Any:
                     "qualified_count": qualified_count,
                     "target_count": target_count,
                     "reflection_count": reflection_count,
+                    "escalation_code": escalation_code,
                     "escalation_reason": reason,
                 },
             )
@@ -2145,6 +2181,7 @@ def _build_campaign_graph(started_monotonic: float) -> Any:
             "executed": executed,
             "draft_shortlist_application_ids": draft_ids,
             "qualified_count": qualified_count,
+            "escalation_code": escalation_code,
             "escalation_reason": reason,
             "plan": [],
         }
@@ -2252,7 +2289,9 @@ def _build_campaign_graph(started_monotonic: float) -> Any:
                     "proposal_count": proposal_count,
                     "qualified_count": state["qualified_count"],
                     "target_count": state["target_count"],
+                    "reflection_count": state["reflection_count"],
                     "escalation": escalation_reason is not None,
+                    "escalation_code": state.get("escalation_code"),
                     "escalation_reason": escalation_reason,
                 },
             )
@@ -2348,6 +2387,10 @@ def run_campaign(tenant_id: uuid.UUID, session: Session, campaign_id: str) -> No
     if row is None or row.status not in RUNNING_STATUSES:
         return  # already finished, at Checkpoint, or redelivered after cancel
 
+    # End the outer @tenant_task read-only transaction before graph execution so it never sits
+    # idle-in-transaction while graph nodes run their own short tenant_session transactions.
+    session.rollback()
+
     started_monotonic = time.monotonic()
     initial_state: CampaignState = {
         "tenant_id": str(tenant_id),
@@ -2361,20 +2404,24 @@ def run_campaign(tenant_id: uuid.UUID, session: Session, campaign_id: str) -> No
         "executed": [],
         "scoring_run_id": None,
         "qualified_count": 0,
-        "rediscovery_candidate_ids": [],
-        "what_if_suggestions": [],
         "draft_shortlist_application_ids": [],
         "reflection_count": int(row.reflection_count),
         "revision_count": int(row.revision_count),
+        "escalation_code": None,
         "escalation_reason": None,
         "stop_status": None,
         "error_code": None,
     }
 
     builder = _build_campaign_graph(started_monotonic)
+    config: dict[str, Any] = {"configurable": {"thread_id": str(row.id)}}
     with PostgresSaver.from_conn_string(_psycopg_conn_string()) as checkpointer:
         graph = builder.compile(checkpointer=checkpointer)
-        graph.invoke(initial_state, config={"configurable": {"thread_id": str(row.id)}})
+        existing = graph.get_state(config)
+        if existing.next:
+            graph.invoke(None, config=config)
+        else:
+            graph.invoke(initial_state, config=config)
 
 
 # ---------------------------------------------------------------------------
@@ -2667,48 +2714,6 @@ async def create_campaign(
     )
     outbox.enqueue_after_commit(auth.db, run_campaign, (str(auth.tenant_id), str(campaign_id)))
     return CampaignCreated(id=campaign_id, status="PLANNING")
-
-
-@router.get("/{job_id}/campaigns")
-async def list_campaigns(job_id: uuid.UUID, auth: JobReader) -> list[CampaignSummary]:
-    """List Campaigns of a Job newest first."""
-    rows = (
-        await auth.db.execute(
-            text(
-                "SELECT id, job_id, brief, target_count, status, escalation_reason,"
-                "  error_code, reflection_count, revision_count, cost_cap_usd, created_by,"
-                "  decided_by, created_at, checkpoint_at, finished_at, updated_at"
-                " FROM campaigns WHERE job_id = :job_id"
-                " ORDER BY created_at DESC, id DESC"
-            ),
-            {"job_id": job_id},
-        )
-    ).all()
-    summaries: list[CampaignSummary] = []
-    for row in rows:
-        total_cost = await _campaign_cost_async(auth.db, row.id)
-        summaries.append(
-            CampaignSummary(
-                id=row.id,
-                job_id=row.job_id,
-                brief=row.brief,
-                target_count=int(row.target_count),
-                status=row.status,
-                escalation_reason=row.escalation_reason,
-                error_code=row.error_code,
-                reflection_count=int(row.reflection_count),
-                revision_count=int(row.revision_count),
-                cost_cap_usd=float(row.cost_cap_usd),
-                total_cost_usd=float(total_cost),
-                created_by=row.created_by,
-                decided_by=row.decided_by,
-                created_at=row.created_at,
-                checkpoint_at=row.checkpoint_at,
-                finished_at=row.finished_at,
-                updated_at=row.updated_at,
-            )
-        )
-    return summaries
 
 
 @router.get("/{job_id}/campaigns/latest")

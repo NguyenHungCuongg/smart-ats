@@ -780,6 +780,22 @@
       "generate_interview_questions": "Sinh câu hỏi phỏng vấn STAR",
       "request_checkpoint": "Dừng tại Checkpoint"
     },
+    "toolStatus": {
+      "SUCCEEDED": "Thành công",
+      "SKIPPED": "Bỏ qua",
+      "FAILED": "Thất bại",
+      "CANCELLED": "Đã hủy"
+    },
+    "reflectionDecision": {
+      "CHECKPOINT": "Đạt mục tiêu — chuyển tới Checkpoint",
+      "REPLAN": "Tiếp tục — lập kế hoạch bước kế tiếp",
+      "ESCALATE": "Escalation — dừng tại Checkpoint"
+    },
+    "escalationCode": {
+      "EMPTY_POOL": "Job hiện chưa có Application hoạt động nào để đạt mục tiêu {target} ứng viên đạt chuẩn.",
+      "MAX_REFLECT_ROUNDS": "Đã chạm giới hạn tối đa {rounds} vòng phản tư nhưng mới có {qualified}/{target} ứng viên đạt chuẩn.",
+      "INSUFFICIENT_QUALIFIED": "Đã đánh giá toàn bộ Application hiện có nhưng chỉ tìm thấy {qualified}/{target} ứng viên đạt chuẩn."
+    },
     "checkpointTitle": "Checkpoint — Chờ quyết định của Recruiter",
     "checkpointNote": "Chưa có dữ liệu tuyển dụng nào bị thay đổi trong ATS. Hãy xem xét danh sách đề xuất Shortlist, Fit-Gap Report và câu hỏi phỏng vấn STAR bên dưới.",
     "escalationTitle": "Escalation — Chưa đạt số lượng mục tiêu",

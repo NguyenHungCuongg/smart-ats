@@ -780,6 +780,22 @@
       "generate_interview_questions": "Generate STAR questions",
       "request_checkpoint": "Request Checkpoint"
     },
+    "toolStatus": {
+      "SUCCEEDED": "Succeeded",
+      "SKIPPED": "Skipped",
+      "FAILED": "Failed",
+      "CANCELLED": "Cancelled"
+    },
+    "reflectionDecision": {
+      "CHECKPOINT": "Target met — moving to Checkpoint",
+      "REPLAN": "Continuing — planning next step",
+      "ESCALATE": "Escalation — stopping at Checkpoint"
+    },
+    "escalationCode": {
+      "EMPTY_POOL": "No active Applications are available for this Job to reach the target of {target}.",
+      "MAX_REFLECT_ROUNDS": "Reached the maximum of {rounds} reflection rounds with {qualified}/{target} qualified Applications.",
+      "INSUFFICIENT_QUALIFIED": "Evaluated all available active Applications and found only {qualified}/{target} qualified Applications."
+    },
     "checkpointTitle": "Checkpoint — Awaiting Recruiter Decision",
     "checkpointNote": "Nothing in the ATS has been changed yet. Review the proposed Shortlist, Fit-Gap Reports, and STAR interview questions below.",
     "escalationTitle": "Escalation — Target not met",

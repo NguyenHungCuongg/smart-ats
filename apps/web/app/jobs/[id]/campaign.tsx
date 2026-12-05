@@ -25,6 +25,9 @@ import {
   isCampaignRunning,
   knownCampaignErrorCode,
   knownCampaignTool,
+  knownEscalationCode,
+  knownReflectionDecision,
+  knownToolStatus,
   parseCostCapUsd,
   parseTargetCount,
 } from "../campaign";
@@ -176,11 +179,13 @@ export function Campaign({
       return [toolLabel, reason].filter(Boolean).join(": ");
     }
     if (ev.type === "TOOL_RESULT") {
-      const resultStatus = typeof ev.payload.status === "string" ? ev.payload.status : "";
+      const statusKey = knownToolStatus(ev.payload.status);
+      const resultStatus = statusKey ? t(`toolStatus.${statusKey}`) : "";
       return [toolLabel, resultStatus].filter(Boolean).join(" · ");
     }
     if (ev.type === "REFLECTION") {
-      const decision = typeof ev.payload.decision === "string" ? ev.payload.decision : "";
+      const decisionKey = knownReflectionDecision(ev.payload.decision);
+      const decision = decisionKey ? t(`reflectionDecision.${decisionKey}`) : "";
       const qualified = ev.payload.qualified_count;
       const target = ev.payload.target_count;
       const ratio =
@@ -188,9 +193,8 @@ export function Campaign({
       return [decision, ratio].filter(Boolean).join(" · ");
     }
     if (ev.type === "CHECKPOINT") {
-      return typeof ev.payload.escalation_reason === "string" && ev.payload.escalation_reason
-        ? ev.payload.escalation_reason
-        : t("checkpointTitle");
+      const escalationText = formatEscalation(ev.payload);
+      return escalationText ?? t("checkpointTitle");
     }
     if (ev.type === "ERROR") {
       const code = typeof ev.payload.error_code === "string" ? ev.payload.error_code : null;
@@ -200,6 +204,25 @@ export function Campaign({
     return "";
   }
 
+  function formatEscalation(payload: Record<string, unknown> | null): string | null {
+    if (!payload) return campaign?.escalation_reason ?? null;
+    const code = knownEscalationCode(payload.escalation_code);
+    if (code) {
+      return t(`escalationCode.${code}`, {
+        qualified: Number(payload.qualified_count ?? 0),
+        target: Number(payload.target_count ?? campaign?.target_count ?? 0),
+        rounds: Number(payload.reflection_count ?? campaign?.reflection_count ?? 0),
+      });
+    }
+    return typeof payload.escalation_reason === "string" && payload.escalation_reason
+      ? payload.escalation_reason
+      : (campaign?.escalation_reason ?? null);
+  }
+
+  const latestCheckpointEvent = campaign?.events.findLast((ev) => ev.type === "CHECKPOINT") ?? null;
+  const escalationMessage = campaign?.escalation_reason
+    ? formatEscalation(latestCheckpointEvent?.payload ?? null)
+    : null;
   const errorCodeKey = knownCampaignErrorCode(campaign?.error_code ?? null);
 
   return (
@@ -305,7 +328,7 @@ export function Campaign({
                     aria-current={isCurrent ? "step" : undefined}
                     className={
                       isCurrent
-                        ? "rounded-xs bg-accent-lime px-2.5 py-1 text-ink-deep"
+                        ? "rounded-xs bg-primary px-2.5 py-1 text-on-primary"
                         : isDone
                           ? "rounded-xs bg-surface-night px-2.5 py-1 text-on-primary"
                           : "rounded-xs border border-hairline-cloud px-2.5 py-1 text-accent-violet-mid"
@@ -352,7 +375,7 @@ export function Campaign({
           {campaign.status === "FAILED" && (
             <p
               role="alert"
-              className="rounded-lg border-2 border-accent-pink bg-surface-night p-4 text-sm text-on-primary"
+              className="rounded-lg border border-hairline-violet bg-surface-night p-4 text-sm text-on-primary"
             >
               {t("failedBanner", {
                 reason: errorCodeKey
@@ -362,23 +385,23 @@ export function Campaign({
             </p>
           )}
 
-          {/* Checkpoint view: Escalation alert + Shortlist proposals */}
+          {/* Checkpoint view: light transactional surface matching Job page canvas (DESIGN.md) */}
           {campaign.status === "AWAITING_DECISION" && (
-            <div className="flex flex-col gap-4 rounded-xl bg-surface-night p-5 text-on-primary">
+            <div className="flex flex-col gap-4 rounded-xl border border-hairline-cloud bg-surface-canvas-light p-5 text-ink-deep">
               <div className="flex flex-col gap-1">
                 <h3 className="heading-display text-xl font-semibold">{t("checkpointTitle")}</h3>
-                <p className="text-sm text-on-dark-muted">{t("checkpointNote")}</p>
+                <p className="text-sm">{t("checkpointNote")}</p>
               </div>
 
-              {campaign.escalation_reason && (
+              {escalationMessage && (
                 <div
                   role="alert"
-                  className="flex flex-col gap-1 rounded-lg border-2 border-accent-pink bg-surface-canvas-dark p-4"
+                  className="flex flex-col gap-1 rounded-lg border border-hairline-violet bg-surface-night p-4 text-on-primary"
                 >
                   <p className="text-xs font-bold tracking-[0.25px] text-accent-pink uppercase">
                     {t("escalationTitle")}
                   </p>
-                  <p className="text-sm text-on-primary">{campaign.escalation_reason}</p>
+                  <p className="text-sm text-on-primary">{escalationMessage}</p>
                 </div>
               )}
 
@@ -387,7 +410,7 @@ export function Campaign({
                   {t("shortlistTitle", { count: shortlistProposals.length })}
                 </h4>
                 {shortlistProposals.length === 0 ? (
-                  <p className="text-sm text-on-dark-muted">{t("shortlistEmpty")}</p>
+                  <p className="text-sm">{t("shortlistEmpty")}</p>
                 ) : (
                   <ol className="flex flex-col gap-3">
                     {shortlistProposals.map((proposal) => (
@@ -462,18 +485,18 @@ function ProposalCard({
       : `${Math.round(s.must_have_coverage * 100).toLocaleString(locale)}%`;
 
   return (
-    <li className="flex flex-col gap-3 rounded-xl border border-hairline-violet bg-surface-canvas-light p-4 text-ink-deep">
+    <li className="flex flex-col gap-3 rounded-xl border border-hairline-cloud bg-surface-canvas-light p-4 text-ink-deep">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-mono text-sm font-bold">#{s.rank}</span>
           <span className="font-semibold">{s.full_name ?? t("unnamed")}</span>
           <Badge>{stageLabel(s.stage)}</Badge>
           {s.qualified ? (
-            <span className="rounded-xs bg-accent-lime px-2 py-0.5 text-[10px]/[1.8] font-semibold tracking-[0.25px] text-ink-deep uppercase">
-              {t("qualifiedBadge")}
-            </span>
+            <Badge>{t("qualifiedBadge")}</Badge>
           ) : (
-            <Badge>{t("notQualifiedBadge")}</Badge>
+            <span className="rounded-xs border border-hairline-cloud px-2 py-0.5 text-[10px]/[1.8] font-semibold tracking-[0.25px] text-accent-violet-mid uppercase">
+              {t("notQualifiedBadge")}
+            </span>
           )}
         </div>
         {s.anomalies.length > 0 && (

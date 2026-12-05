@@ -178,9 +178,43 @@ export function knownCampaignTool(name: unknown): CampaignToolName | null {
   return (CAMPAIGN_TOOLS as readonly string[]).includes(name) ? (name as CampaignToolName) : null;
 }
 
+export const CAMPAIGN_TOOL_STATUSES = ["SUCCEEDED", "SKIPPED", "FAILED", "CANCELLED"] as const;
+export type CampaignToolStatus = (typeof CAMPAIGN_TOOL_STATUSES)[number];
+
+export const CAMPAIGN_REFLECTION_DECISIONS = ["CHECKPOINT", "REPLAN", "ESCALATE"] as const;
+export type CampaignReflectionDecision = (typeof CAMPAIGN_REFLECTION_DECISIONS)[number];
+
+export const CAMPAIGN_ESCALATION_CODES = [
+  "EMPTY_POOL",
+  "MAX_REFLECT_ROUNDS",
+  "INSUFFICIENT_QUALIFIED",
+] as const;
+export type CampaignEscalationCode = (typeof CAMPAIGN_ESCALATION_CODES)[number];
+
 export function knownCampaignErrorCode(code: string | null): CampaignErrorCode | null {
   if (!code) return null;
   return (CAMPAIGN_ERROR_CODES as readonly string[]).includes(code)
     ? (code as CampaignErrorCode)
+    : null;
+}
+
+export function knownToolStatus(value: unknown): CampaignToolStatus | null {
+  if (typeof value !== "string") return null;
+  return (CAMPAIGN_TOOL_STATUSES as readonly string[]).includes(value)
+    ? (value as CampaignToolStatus)
+    : null;
+}
+
+export function knownReflectionDecision(value: unknown): CampaignReflectionDecision | null {
+  if (typeof value !== "string") return null;
+  return (CAMPAIGN_REFLECTION_DECISIONS as readonly string[]).includes(value)
+    ? (value as CampaignReflectionDecision)
+    : null;
+}
+
+export function knownEscalationCode(value: unknown): CampaignEscalationCode | null {
+  if (typeof value !== "string") return null;
+  return (CAMPAIGN_ESCALATION_CODES as readonly string[]).includes(value)
+    ? (value as CampaignEscalationCode)
     : null;
 }
