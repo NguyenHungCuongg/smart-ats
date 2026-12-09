@@ -68,6 +68,8 @@ test("maps SSE events, API error codes, and known tools/error codes", () => {
   expect(campaignCancelError(500)).toBe("failed");
 
   expect(knownCampaignTool("run_scoring")).toBe("run_scoring");
+  expect(knownCampaignTool("rediscover_candidates")).toBe("rediscover_candidates");
+  expect(knownCampaignTool("simulate_criteria_change")).toBe("simulate_criteria_change");
   expect(knownCampaignTool("change_stage")).toBeNull();
 
   expect(knownCampaignErrorCode("COST_CAP_EXCEEDED")).toBe("COST_CAP_EXCEEDED");

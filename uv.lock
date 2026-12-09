@@ -1394,6 +1394,7 @@ name = "smart-ats-scoring"
 version = "0.0.0"
 source = { editable = "packages/scoring" }
 dependencies = [
+    { name = "langgraph" },
     { name = "openai" },
     { name = "pypdf", extra = ["crypto"] },
     { name = "python-docx" },
@@ -1401,6 +1402,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "langgraph", specifier = ">=1.2.25" },
     { name = "openai", specifier = "~=3.29.0" },
     { name = "pypdf", extras = ["crypto"], specifier = "~=6.20.1" },
     { name = "python-docx", specifier = "~=1.2.0" },

@@ -256,3 +256,153 @@ test("hides create and cancel controls for Reviewer and locks archived Jobs", ()
   expect(archivedHtml).toContain("Job đã lưu trữ nên không thể tạo Campaign mới.");
   expect(archivedHtml).not.toContain("Chạy Campaign");
 });
+
+test("renders Rediscovery and What-if proposals at Checkpoint in vi and en with Reviewer contact redaction", () => {
+  const shortfallCampaign: CampaignDetail = {
+    ...checkpointCampaign,
+    reflection_count: 1,
+    proposals: [
+      ...checkpointCampaign.proposals,
+      {
+        id: "prop-rd-1",
+        kind: "REDISCOVERY",
+        application_id: null,
+        candidate_id: "cand-pool-1",
+        payload: { rank: 1, similarity: 0.91, qualified: true },
+        accepted: null,
+        created_at: "2026-12-01T10:01:00Z",
+        shortlist: null,
+        rediscovery: {
+          candidate_id: "cand-pool-1",
+          cv_document_id: "cv-pool-1",
+          full_name: "Trần Thị Pool",
+          file_name: "pool.pdf",
+          email: "pool.hidden@example.com",
+          phone: "0933444555",
+          rank: 1,
+          similarity: 0.91,
+          qualified: true,
+          technical_score: 88,
+          soft_skills_score: 82,
+          experience_score: 84,
+          total_score: 85.9,
+          must_have_coverage: 1,
+          must_have_detail: {
+            matched: ["Python"],
+            missing: [],
+            matches: [
+              { must_have: "Python", cv_skill: "Python", method: "EXACT", similarity: null },
+            ],
+          },
+          experience_detail: null,
+          rubric_grades: {
+            technical: {
+              grade: 5,
+              reason: "Thành thạo Python và FastAPI",
+              evidence: ["Xây dựng REST API bằng FastAPI"],
+              grounded: true,
+            },
+            soft_skills: {
+              grade: 4,
+              reason: "Phối hợp tốt",
+              evidence: [],
+              grounded: true,
+            },
+            experience: {
+              grade: 4,
+              reason: "Đủ kinh nghiệm",
+              evidence: [],
+              grounded: true,
+            },
+          },
+          fit_gap_report: {
+            strengths: [{ text: "Kinh nghiệm FastAPI thực chiến", evidence: [], grounded: true }],
+            gaps: [],
+            recommendations: [],
+          },
+          grounding_rate: 1.0,
+          anomalies: [],
+        },
+        what_if: null,
+      },
+      {
+        id: "prop-wi-1",
+        kind: "WHAT_IF",
+        application_id: null,
+        candidate_id: null,
+        payload: { rank: 1, kind: "MUST_HAVE", demoted_skills: ["Kubernetes"], gain: 2 },
+        accepted: null,
+        created_at: "2026-12-01T10:01:00Z",
+        shortlist: null,
+        rediscovery: null,
+        what_if: {
+          rank: 1,
+          kind: "MUST_HAVE",
+          demoted_skills: ["Kubernetes"],
+          weights_before: null,
+          weights: null,
+          qualified_before: 1,
+          qualified_after: 3,
+          gain: 2,
+          newly_qualified_application_ids: ["app-2", "app-3"],
+        },
+      },
+      {
+        id: "prop-wi-2",
+        kind: "WHAT_IF",
+        application_id: null,
+        candidate_id: null,
+        payload: { rank: 2, kind: "WEIGHTS", gain: 1 },
+        accepted: null,
+        created_at: "2026-12-01T10:01:00Z",
+        shortlist: null,
+        rediscovery: null,
+        what_if: {
+          rank: 2,
+          kind: "WEIGHTS",
+          demoted_skills: [],
+          weights_before: { technical: 55, soft_skills: 15, experience: 30 },
+          weights: { technical: 45, soft_skills: 25, experience: 30 },
+          qualified_before: 1,
+          qualified_after: 2,
+          gain: 1,
+          newly_qualified_application_ids: ["app-4"],
+        },
+      },
+    ],
+  };
+
+  const viHtml = render("vi", { initialCampaign: shortfallCampaign });
+  expect(viHtml).toContain("Ứng viên đề xuất từ Talent Rediscovery (1)");
+  expect(viHtml).toContain("Trần Thị Pool");
+  expect(viHtml).toContain("pool.hidden@example.com");
+  expect(viHtml).toContain("91%");
+  expect(viHtml).toContain("Kinh nghiệm FastAPI thực chiến");
+  expect(viHtml).toContain("Gợi ý điều chỉnh tiêu chí — What-if (2)");
+  expect(viHtml).toContain("Kubernetes");
+  expect(viHtml).toContain("+2 đạt chuẩn");
+  expect(viHtml).toContain("Ứng viên đạt chuẩn: 1 → 3");
+  expect(viHtml).toContain("45% / 25% / 30%");
+
+  const enHtml = render("en", { initialCampaign: shortfallCampaign });
+  expect(enHtml).toContain("Talent Rediscovery proposals (1)");
+  expect(enHtml).toContain("What-if suggestions (2)");
+  expect(enHtml).toContain("+2 qualified");
+  expect(enHtml).toContain("Qualified Applications: 1 → 3");
+  // Fit-Gap Report stays verbatim in en mode (NFR-USE-03).
+  expect(enHtml).toContain("Kinh nghiệm FastAPI thực chiến");
+
+  // Reviewer view omits email and phone on REDISCOVERY proposals.
+  const reviewerShortfall: CampaignDetail = {
+    ...shortfallCampaign,
+    proposals: shortfallCampaign.proposals.map((p) => ({
+      ...p,
+      shortlist: p.shortlist ? { ...p.shortlist, email: undefined, phone: undefined } : null,
+      rediscovery: p.rediscovery ? { ...p.rediscovery, email: undefined, phone: undefined } : null,
+    })),
+  };
+  const reviewerHtml = render("vi", { editable: false, initialCampaign: reviewerShortfall });
+  expect(reviewerHtml).toContain("Trần Thị Pool");
+  expect(reviewerHtml).not.toContain("pool.hidden@example.com");
+  expect(reviewerHtml).not.toContain("0933444555");
+});

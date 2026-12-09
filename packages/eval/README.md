@@ -103,7 +103,7 @@ Implement `harness.Config` and add an instance in `configs()` in `src/smart_ats_
 
 ## Experiment 3 (value of the Agent)
 
-`scenarios/experiment3-v1.json` holds the 12 Campaign scenarios of the plan's §6 and their acceptable tool sets, written before the Agent exists. `smart_ats_eval.experiment3` compares **runners** of a Campaign on them (`CampaignRunner.run(scenario) -> CampaignRun`); the fixed Baseline (`fixed_baseline.py`: always parse → score → shortlist → interview questions, everything again, no Rediscovery or What-if Suggestion) is the one runner so far, and the Agent's is added to `runners()` in `experiment3_cli.py` when it exists.
+`scenarios/experiment3-v1.json` holds the 12 Campaign scenarios of the plan's §6 and their acceptable tool sets, written before the Agent exists. `smart_ats_eval.experiment3` compares **runners** of a Campaign on them (`CampaignRunner.run(scenario) -> CampaignRun`): the fixed Baseline (`fixed_baseline.py`: always parse → score → shortlist → interview questions, everything again, no Rediscovery or What-if Suggestion) and the Smart Recruitment Agent (`agent_runner.py`: the shared LangGraph `StateGraph` from `smart_ats_scoring.campaign_agent` with Rediscovery, deterministic What-if Suggestion, and FR-A0 table + audit-log invariant checks), both registered in `runners()` in `experiment3_cli.py`.
 
 ```sh
 uv run --env-file .env python -m smart_ats_eval.experiment3_cli packages/eval/scenarios/experiment3-v1.json
