@@ -35,6 +35,8 @@ export const CAMPAIGN_TOOLS = [
   "parse_job",
   "parse_pending_cvs",
   "run_scoring",
+  "rediscover_candidates",
+  "simulate_criteria_change",
   "draft_shortlist",
   "generate_interview_questions",
   "request_checkpoint",
@@ -79,6 +81,40 @@ export type ShortlistProposalDetails = ScoreDetails & {
   interview_questions: InterviewQuestionSet | null;
 };
 
+export type RediscoveryProposalDetails = ScoreDetails & {
+  candidate_id: string;
+  cv_document_id: string | null;
+  full_name: string | null;
+  file_name: string | null;
+  /** Present only for Company Admin and Recruiter; omitted for Reviewer (SRS §2.1). */
+  email?: string | null;
+  /** Present only for Company Admin and Recruiter; omitted for Reviewer (SRS §2.1). */
+  phone?: string | null;
+  rank: number;
+  similarity: number;
+  qualified: boolean;
+  grounding_rate: number | null;
+  anomalies: string[];
+};
+
+export type WhatIfWeights = {
+  technical: number;
+  soft_skills: number;
+  experience: number;
+};
+
+export type WhatIfProposalDetails = {
+  rank: number;
+  kind: "MUST_HAVE" | "WEIGHTS";
+  demoted_skills: string[];
+  weights_before: WhatIfWeights | null;
+  weights: WhatIfWeights | null;
+  qualified_before: number;
+  qualified_after: number;
+  gain: number;
+  newly_qualified_application_ids: string[];
+};
+
 export type CampaignProposal = {
   id: string;
   kind: ProposalKind;
@@ -88,6 +124,8 @@ export type CampaignProposal = {
   accepted: boolean | null;
   created_at: string;
   shortlist: ShortlistProposalDetails | null;
+  rediscovery?: RediscoveryProposalDetails | null;
+  what_if?: WhatIfProposalDetails | null;
 };
 
 export type CampaignDetail = {
@@ -188,6 +226,7 @@ export const CAMPAIGN_ESCALATION_CODES = [
   "EMPTY_POOL",
   "MAX_REFLECT_ROUNDS",
   "INSUFFICIENT_QUALIFIED",
+  "INSUFFICIENT_AFTER_RECOVERY",
 ] as const;
 export type CampaignEscalationCode = (typeof CAMPAIGN_ESCALATION_CODES)[number];
 

@@ -1,4 +1,4 @@
-"""Print the Experiment 3 table for the fixed Baseline:
+"""Print the Experiment 3 comparison table for Baseline (fixed) vs Smart Recruitment Agent:
 python -m smart_ats_eval.experiment3_cli SCENARIOS [--cache DIR]."""
 
 import argparse
@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from smart_ats_eval import dataset, experiment3, scenarios
+from smart_ats_eval.agent_runner import SmartRecruitmentAgent
 from smart_ats_eval.cache import provider_clients
 from smart_ats_eval.fixed_baseline import FixedBaseline
 from smart_ats_scoring.embedding import embedder_from_env
@@ -14,7 +15,7 @@ from smart_ats_scoring.llm import has_llm_key, llm_from_env
 
 
 def runners(cache: Path | None = None) -> list[experiment3.CampaignRunner]:
-    """Every runner compared on each run. The Agent is added here when it exists.
+    """Every runner compared on each run: fixed Baseline and Smart Recruitment Agent.
 
     With `cache`, every provider call is replayed from that directory when an earlier
     invocation made it, as in Experiment 1.
@@ -22,7 +23,10 @@ def runners(cache: Path | None = None) -> list[experiment3.CampaignRunner]:
     extraction, reasoning, embedder, _, _ = provider_clients(
         cache, make_llm=llm_from_env, make_embedder=embedder_from_env
     )
-    return [FixedBaseline(extraction, reasoning, embedder)]
+    return [
+        FixedBaseline(extraction, reasoning, embedder),
+        SmartRecruitmentAgent(extraction, reasoning, embedder),
+    ]
 
 
 def main(argv: Sequence[str] | None = None) -> None:

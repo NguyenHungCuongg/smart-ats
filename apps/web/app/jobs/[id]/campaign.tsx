@@ -101,6 +101,8 @@ export function Campaign({
   const running = campaign !== null && isCampaignRunning(campaign.status);
   const phaseIdx = campaign ? campaignPhaseIndex(campaign.status) : -1;
   const shortlistProposals = (campaign?.proposals ?? []).filter((p) => p.kind === "SHORTLIST");
+  const rediscoveryProposals = (campaign?.proposals ?? []).filter((p) => p.kind === "REDISCOVERY");
+  const whatIfProposals = (campaign?.proposals ?? []).filter((p) => p.kind === "WHAT_IF");
 
   async function onStart(event: FormEvent) {
     event.preventDefault();
@@ -210,6 +212,9 @@ export function Campaign({
     if (code) {
       return t(`escalationCode.${code}`, {
         qualified: Number(payload.qualified_count ?? 0),
+        rediscovery: Number(payload.rediscovery_qualified_count ?? 0),
+        totalQualified:
+          Number(payload.qualified_count ?? 0) + Number(payload.rediscovery_qualified_count ?? 0),
         target: Number(payload.target_count ?? campaign?.target_count ?? 0),
         rounds: Number(payload.reflection_count ?? campaign?.reflection_count ?? 0),
       });
@@ -430,6 +435,42 @@ export function Campaign({
                   </ol>
                 )}
               </div>
+
+              {rediscoveryProposals.length > 0 && (
+                <div className="flex flex-col gap-3 border-t border-hairline-cloud pt-4">
+                  <div className="flex flex-col gap-1">
+                    <h4 className="text-sm font-semibold tracking-[0.2px] uppercase">
+                      {t("rediscoveryTitle", { count: rediscoveryProposals.length })}
+                    </h4>
+                    <p className="text-sm">{t("rediscoveryNote")}</p>
+                  </div>
+                  <ol className="flex flex-col gap-3">
+                    {rediscoveryProposals.map((proposal) => (
+                      <RediscoveryProposalCard
+                        key={proposal.id}
+                        proposal={proposal}
+                        locale={locale}
+                      />
+                    ))}
+                  </ol>
+                </div>
+              )}
+
+              {whatIfProposals.length > 0 && (
+                <div className="flex flex-col gap-3 border-t border-hairline-cloud pt-4">
+                  <div className="flex flex-col gap-1">
+                    <h4 className="text-sm font-semibold tracking-[0.2px] uppercase">
+                      {t("whatIfTitle", { count: whatIfProposals.length })}
+                    </h4>
+                    <p className="text-sm">{t("whatIfNote")}</p>
+                  </div>
+                  <ul className="grid gap-3 sm:grid-cols-2">
+                    {whatIfProposals.map((proposal) => (
+                      <WhatIfProposalCard key={proposal.id} proposal={proposal} locale={locale} />
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>
           )}
 
@@ -568,6 +609,166 @@ function ProposalCard({
           />
         </div>
       </details>
+    </li>
+  );
+}
+
+function RediscoveryProposalCard({
+  proposal,
+  locale,
+}: {
+  proposal: CampaignProposal;
+  locale: string;
+}) {
+  const t = useTranslations("campaign");
+  const r = proposal.rediscovery;
+  if (!r) return null;
+
+  const fmt = (value: number | null) =>
+    value === null ? "—" : value.toLocaleString(locale, { maximumFractionDigits: 2 });
+  const similarityPct = `${Math.round(r.similarity * 100).toLocaleString(locale)}%`;
+  const coveragePct =
+    r.must_have_coverage === null
+      ? "—"
+      : `${Math.round(r.must_have_coverage * 100).toLocaleString(locale)}%`;
+
+  return (
+    <li className="flex flex-col gap-3 rounded-xl border border-hairline-cloud bg-surface-canvas-light p-4 text-ink-deep">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-mono text-sm font-bold">#{r.rank}</span>
+          <span className="font-semibold">{r.full_name ?? t("unnamed")}</span>
+          {r.qualified ? (
+            <Badge>{t("qualifiedBadge")}</Badge>
+          ) : (
+            <span className="rounded-xs border border-hairline-cloud px-2 py-0.5 text-[10px]/[1.8] font-semibold tracking-[0.25px] text-accent-violet-mid uppercase">
+              {t("notQualifiedBadge")}
+            </span>
+          )}
+        </div>
+        {r.anomalies.length > 0 && (
+          <span className="rounded-xs border border-accent-pink px-2 py-0.5 text-[10px]/[1.8] font-semibold tracking-[0.25px] text-ink-deep uppercase">
+            {t("anomaliesWarning", { count: r.anomalies.length })}
+          </span>
+        )}
+      </div>
+
+      {/* Contact fields appear only when returned by API (Recruiter / Company Admin, never Reviewer). */}
+      {(r.email || r.phone) && (
+        <p className="font-mono text-xs">{[r.email, r.phone].filter(Boolean).join(" · ")}</p>
+      )}
+
+      <dl className="grid grid-cols-2 gap-3 rounded-lg border border-hairline-cloud p-3 sm:grid-cols-6">
+        <div>
+          <dt className="text-[10px] font-semibold tracking-[0.25px] uppercase">
+            {t("scoreSimilarity")}
+          </dt>
+          <dd className="font-mono text-base font-bold">{similarityPct}</dd>
+        </div>
+        <div>
+          <dt className="text-[10px] font-semibold tracking-[0.25px] uppercase">
+            {t("scoreTotal")}
+          </dt>
+          <dd className="font-mono text-lg font-bold">{fmt(r.total_score)}</dd>
+        </div>
+        <div>
+          <dt className="text-[10px] font-semibold tracking-[0.25px] uppercase">
+            {t("scoreTechnical")}
+          </dt>
+          <dd className="font-mono text-base font-semibold">{fmt(r.technical_score)}</dd>
+        </div>
+        <div>
+          <dt className="text-[10px] font-semibold tracking-[0.25px] uppercase">
+            {t("scoreSoftSkills")}
+          </dt>
+          <dd className="font-mono text-base font-semibold">{fmt(r.soft_skills_score)}</dd>
+        </div>
+        <div>
+          <dt className="text-[10px] font-semibold tracking-[0.25px] uppercase">
+            {t("scoreExperience")}
+          </dt>
+          <dd className="font-mono text-base font-semibold">{fmt(r.experience_score)}</dd>
+        </div>
+        <div>
+          <dt className="text-[10px] font-semibold tracking-[0.25px] uppercase">
+            {t("scoreCoverage")}
+          </dt>
+          <dd className="font-mono text-base font-semibold">{coveragePct}</dd>
+        </div>
+      </dl>
+
+      {r.anomalies.length > 0 && (
+        <ul className="flex flex-wrap gap-2">
+          {r.anomalies.map((anomaly, idx) => (
+            <li key={idx} className="rounded-xs border border-accent-pink px-2 py-1 text-xs">
+              {anomaly}
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <details className="flex flex-col gap-3 border-t border-hairline-cloud pt-3">
+        <summary className="cursor-pointer text-sm font-medium underline">
+          {t("viewFitGapReport")}
+        </summary>
+        <div className="mt-3 flex flex-col gap-4">
+          <ScoreBreakdown score={r} />
+        </div>
+      </details>
+    </li>
+  );
+}
+
+function WhatIfProposalCard({ proposal, locale }: { proposal: CampaignProposal; locale: string }) {
+  const t = useTranslations("campaign");
+  const w = proposal.what_if;
+  if (!w) return null;
+
+  const fmtWeights = (wt: { technical: number; soft_skills: number; experience: number }) =>
+    `${wt.technical.toLocaleString(locale)}% / ${wt.soft_skills.toLocaleString(locale)}% / ${wt.experience.toLocaleString(locale)}%`;
+
+  return (
+    <li className="flex flex-col justify-between gap-3 rounded-xl border border-hairline-cloud bg-surface-canvas-light p-4 text-ink-deep">
+      <div className="flex flex-col gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Badge>{w.kind === "MUST_HAVE" ? t("whatIfKindMustHave") : t("whatIfKindWeights")}</Badge>
+          <Badge>{t("whatIfGainBadge", { gain: w.gain.toLocaleString(locale) })}</Badge>
+        </div>
+
+        {w.kind === "MUST_HAVE" && w.demoted_skills.length > 0 && (
+          <div className="flex flex-col gap-1.5 text-sm">
+            <span className="font-medium">{t("whatIfDemoteLabel")}</span>
+            <ul className="flex flex-wrap gap-1.5">
+              {w.demoted_skills.map((skill) => (
+                <li
+                  key={skill}
+                  className="rounded-xs border border-hairline-cloud px-2 py-0.5 font-mono text-xs font-semibold"
+                >
+                  {skill}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {w.kind === "WEIGHTS" && w.weights && (
+          <div className="flex flex-col gap-1 text-sm">
+            <span className="font-medium">{t("whatIfWeightsLabel")}</span>
+            <p className="font-mono text-xs font-semibold">
+              {w.weights_before
+                ? `${fmtWeights(w.weights_before)} → ${fmtWeights(w.weights)}`
+                : fmtWeights(w.weights)}
+            </p>
+          </div>
+        )}
+      </div>
+
+      <p className="border-t border-hairline-cloud pt-2 font-mono text-xs font-semibold">
+        {t("whatIfQualifiedChange", {
+          before: w.qualified_before.toLocaleString(locale),
+          after: w.qualified_after.toLocaleString(locale),
+        })}
+      </p>
     </li>
   );
 }

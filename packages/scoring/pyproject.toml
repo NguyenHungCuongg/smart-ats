@@ -4,6 +4,7 @@ version = "0.0.0"
 description = "Smart ATS scoring library: Document Extraction, JD/CV parsing, Blind Profile"
 requires-python = ">=3.13,<3.14"
 dependencies = [
+    "langgraph>=1.2.25",
     "openai~=3.29.0",
     "pypdf[crypto]~=6.20.1",
     "python-docx~=1.2.0",

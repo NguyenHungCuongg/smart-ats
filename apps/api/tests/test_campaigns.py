@@ -977,3 +977,605 @@ async def test_rbac_reviewer_redacts_contact_and_cross_tenant_returns_404(
                     f"/api/jobs/{job_id}/campaigns/{campaign_id}/cancel", headers=user.headers
                 )
             ).status_code == 404
+
+
+def _unit_vec(angle: float) -> list[float]:
+    import math
+
+    vec = [0.0] * embedding.DIMENSIONS
+    vec[0] = math.cos(angle)
+    vec[1] = math.sin(angle)
+    return vec
+
+
+class _Fixed1536Embedder:
+    model = EMBEDDING_MODEL
+
+    def __init__(self, vec: list[float] | None = None) -> None:
+        self.vec = vec or _unit_vec(0.0)
+        self.calls: list[list[str]] = []
+
+    def embed(self, texts: list[str]) -> embedding.EmbeddingResult:
+        self.calls.append(list(texts))
+        return embedding.EmbeddingResult(
+            [list(self.vec) for _ in texts], Usage(self.model, 25, 0, 0)
+        )
+
+
+def _seed_talent_pool_candidate(
+    user: User,
+    objects: dict[str, bytes],
+    *,
+    full_name: str,
+    email: str,
+    phone: str,
+    skills: list[str],
+    vec: list[float],
+    anonymized: bool = False,
+) -> dict[str, str]:
+    key = f"t/{user.tenant_id}/cv/{uuid.uuid4()}.docx"
+    objects[key] = CV
+    parsed = profile(full_name=full_name, email=email, phone=phone)
+    parsed["skills"] = {"hard": skills, "soft": [], "tools": ["Docker"], "languages": []}
+    blind = {
+        "skills": parsed["skills"],
+        "work_history": parsed["work_history"],
+        "education": parsed["education"],
+        "certifications": parsed["certifications"],
+        "anomalies": [],
+    }
+    [row] = query(
+        user,
+        "WITH c AS ("
+        "  INSERT INTO candidates (tenant_id, full_name, email, phone, consent_source,"
+        "    consent_at, last_activity_at, anonymized_at)"
+        "  VALUES (:tid, :name, :email, :phone, 'RECRUITER_ATTESTED', now(), now(),"
+        "    CASE WHEN :anon THEN now() ELSE NULL END)"
+        "  RETURNING id"
+        ")"
+        " INSERT INTO cv_documents (tenant_id, candidate_id, storage_key, file_name, mime_type,"
+        "  sha256, parse_status, parsed_profile, blind_profile, embedding, embedding_model)"
+        " SELECT :tid, c.id, :key, 'pool_cv.docx', 'docx', :sha, 'PARSED',"
+        "  CAST(:parsed AS jsonb), CAST(:blind AS jsonb), CAST(:emb AS vector), :emodel"
+        " FROM c RETURNING id AS cv_document_id, candidate_id",
+        tid=user.tenant_id,
+        name=full_name,
+        email=email,
+        phone=phone,
+        anon=anonymized,
+        key=key,
+        sha=uuid.uuid4().hex,
+        parsed=json.dumps(parsed),
+        blind=json.dumps(blind),
+        emb=rediscovery.format_vector(vec),
+        emodel=EMBEDDING_MODEL,
+    )
+    return {k: str(v) for k, v in row.items()}
+
+
+def _seed_scored_application(
+    user: User,
+    objects: dict[str, bytes],
+    job_id: str,
+    run_id: str,
+    *,
+    full_name: str,
+    email: str,
+    skills: list[str],
+    matched: list[str],
+    missing: list[str],
+    technical_score: float,
+    technical_grade: int,
+    soft_skills_score: float,
+    experience_score: float,
+    total_score: float,
+    must_have_coverage: float,
+) -> dict[str, str]:
+    app_row = _add_parsed_qualified_application(
+        user, objects, job_id, full_name=full_name, email=email, skills=skills
+    )
+    rubric = {
+        "technical": {"grade": technical_grade, "reason": "ok", "evidence": []},
+        "soft_skills": {"grade": 4, "reason": "ok", "evidence": []},
+        "experience": {"grade": 4, "reason": "ok", "evidence": []},
+    }
+    mh_detail = {
+        "matched": matched,
+        "missing": missing,
+        "matches": [
+            {"must_have": s, "cv_skill": s, "method": "EXACT", "similarity": None} for s in matched
+        ],
+    }
+    query(
+        user,
+        "INSERT INTO score_results (tenant_id, scoring_run_id, application_id, cv_document_id,"
+        "  status, technical_score, soft_skills_score, experience_score, total_score,"
+        "  must_have_coverage, must_have_detail, rubric_grades, fit_gap_report, grounding_rate)"
+        " VALUES (:tid, :run_id, :app_id, :cv_id, 'SCORED', :tech, :soft, :exp, :total,"
+        "  :cov, CAST(:mhd AS jsonb), CAST(:rubric AS jsonb), CAST(:report AS jsonb), 1.0)"
+        " RETURNING id",
+        tid=user.tenant_id,
+        run_id=run_id,
+        app_id=app_row["id"],
+        cv_id=app_row["cv_document_id"],
+        tech=technical_score,
+        soft=soft_skills_score,
+        exp=experience_score,
+        total=total_score,
+        cov=must_have_coverage,
+        mhd=json.dumps(mh_detail),
+        rubric=json.dumps(rubric),
+        report=json.dumps({"strengths": [], "gaps": [], "recommendations": []}),
+    )
+    return app_row
+
+
+def _seed_completed_run(user: User, job_id: str) -> str:
+    [run] = query(
+        user,
+        "INSERT INTO scoring_runs (tenant_id, job_id, trigger_mode, weights, criteria_snapshot,"
+        "  model, embedding_model, prompt_version, rubric_version, status, created_by,"
+        "  completed_at)"
+        " SELECT tenant_id, id, 'MANUAL',"
+        "  jsonb_build_object('technical', weight_technical, 'soft_skills', weight_soft_skills,"
+        "    'experience', weight_experience),"
+        "  criteria || jsonb_build_object('title', title, 'level', level),"
+        "  :model, :emb, 'v1', 'v1', 'COMPLETED', :uid, now()"
+        " FROM jobs WHERE id = :job_id RETURNING id",
+        job_id=job_id,
+        model=MODEL,
+        emb=EMBEDDING_MODEL,
+        uid=user.id,
+    )
+    return str(run["id"])
+
+
+@pytest.mark.cross_tenant
+async def test_shortfall_rediscovery_branch_rls_invariants_and_reviewer_redaction(
+    client: AsyncClient,
+    recruiter: User,
+    objects: dict[str, bytes],
+    enqueued: list[tuple[str, ...]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shortfall triggers rediscover_candidates under Forced RLS, zero ATS mutations,
+    and redacts email/phone on REDISCOVERY proposals for assigned Reviewers."""
+    job_id = make_job(recruiter, objects, confirmed=True)
+    run_id = _seed_completed_run(recruiter, job_id)
+    app1 = _seed_scored_application(
+        recruiter,
+        objects,
+        job_id,
+        run_id,
+        full_name="Ứng Viên Đạt 1",
+        email="app1@example.com",
+        skills=["Python", "PostgreSQL"],
+        matched=["Python", "PostgreSQL"],
+        missing=[],
+        technical_score=90.0,
+        technical_grade=5,
+        soft_skills_score=80.0,
+        experience_score=80.0,
+        total_score=85.5,
+        must_have_coverage=1.0,
+    )
+
+    # Tenant A eligible Talent Pool candidate + anonymized candidate (excluded).
+    pool_good = _seed_talent_pool_candidate(
+        recruiter,
+        objects,
+        full_name="Ứng Viên Pool Tốt",
+        email="pool.secret@example.com",
+        phone="0977666555",
+        skills=["Python", "PostgreSQL"],
+        vec=_unit_vec(0.05),
+    )
+    _seed_talent_pool_candidate(
+        recruiter,
+        objects,
+        full_name="Ứng Viên Đã Ẩn Danh",
+        email="anon@example.com",
+        phone="0911000000",
+        skills=["Python", "PostgreSQL"],
+        vec=_unit_vec(0.01),
+        anonymized=True,
+    )
+    # Tenant B matching candidate MUST never appear under Forced RLS.
+    other_tenant = make_user("COMPANY_ADMIN")
+    pool_other = _seed_talent_pool_candidate(
+        other_tenant,
+        objects,
+        full_name="Tenant B Candidate",
+        email="tenantb@example.com",
+        phone="0922000000",
+        skills=["Python", "PostgreSQL"],
+        vec=_unit_vec(0.0),
+    )
+
+    reviewer = make_user("REVIEWER", recruiter.tenant_id)
+    await client.put(
+        f"/api/jobs/{job_id}/reviewers",
+        headers=recruiter.headers,
+        json={"user_ids": [str(reviewer.id)]},
+    )
+
+    apps_before = query(
+        recruiter,
+        "SELECT id, stage, source FROM applications WHERE job_id = :job_id ORDER BY id",
+        job_id=job_id,
+    )
+    emails_before = query(recruiter, "SELECT count(*) AS c FROM email_messages")[0]["c"]
+    stage_hist_before = query(recruiter, "SELECT count(*) AS c FROM application_stage_history")[0][
+        "c"
+    ]
+
+    llm = DispatchingLlm(
+        plans=[
+            {"rationale": "Main path already scored; inspect in reflect.", "steps": []},
+            {
+                "rationale": "Short of target; search Talent Pool.",
+                "steps": [{"tool": "rediscover_candidates", "reason": "Find matching pool CVs"}],
+            },
+        ],
+        score_payload=_high_score_payload(),
+    )
+    embedder = _Fixed1536Embedder(_unit_vec(0.0))
+    monkeypatch.setattr(campaigns, "llm_from_env", lambda model, **_: llm)
+    monkeypatch.setattr(campaigns, "embedder_from_env", lambda model, **_: embedder)
+
+    resp = await client.post(
+        f"/api/jobs/{job_id}/campaigns",
+        headers=recruiter.headers,
+        json={"brief": "Tìm 2 ứng viên Python/PostgreSQL", "target_count": 2},
+    )
+    assert resp.status_code == 202
+    campaign_id = resp.json()["id"]
+    campaigns.run_campaign.apply(args=enqueued.pop(0)).get()
+
+    # FR-A0 invariants: ZERO new applications, ZERO stage changes, ZERO emails.
+    assert (
+        query(
+            recruiter,
+            "SELECT id, stage, source FROM applications WHERE job_id = :job_id ORDER BY id",
+            job_id=job_id,
+        )
+        == apps_before
+    )
+    assert query(recruiter, "SELECT count(*) AS c FROM email_messages")[0]["c"] == emails_before
+    assert (
+        query(recruiter, "SELECT count(*) AS c FROM application_stage_history")[0]["c"]
+        == stage_hist_before
+    )
+
+    # AGENT Audit Log includes job.rediscovery_scoring_started and stays strictly in allow-list.
+    agent_actions = {
+        r["action"]
+        for r in query(recruiter, "SELECT action FROM audit_logs WHERE actor_type = 'AGENT'")
+    }
+    assert "job.rediscovery_scoring_started" in agent_actions
+    assert agent_actions <= audit.AGENT_ALLOWED_ACTIONS
+
+    # Recruiter sees enriched SHORTLIST + REDISCOVERY proposals (with contact info), ZERO Tenant B.
+    rec_detail = (
+        await client.get(f"/api/jobs/{job_id}/campaigns/{campaign_id}", headers=recruiter.headers)
+    ).json()
+    assert rec_detail["status"] == "AWAITING_DECISION"
+    assert rec_detail["escalation_reason"] is None
+    assert rec_detail["reflection_count"] == 1
+    assert rec_detail["total_cost_usd"] > 0
+
+    by_kind = {p["kind"]: p for p in rec_detail["proposals"]}
+    assert set(by_kind) == {"SHORTLIST", "REDISCOVERY"}
+    assert by_kind["SHORTLIST"]["application_id"] == app1["id"]
+    rd = by_kind["REDISCOVERY"]["rediscovery"]
+    assert rd["candidate_id"] == pool_good["candidate_id"]
+    assert rd["candidate_id"] != pool_other["candidate_id"]
+    assert rd["similarity"] > 0.9
+    assert rd["total_score"] >= 60.0
+    assert rd["must_have_coverage"] == 1.0
+    assert rd["fit_gap_report"] is not None
+    assert rd["email"] == "pool.secret@example.com"
+    assert rd["phone"] == "0977666555"
+
+    # Assigned Reviewer sees REDISCOVERY proposal WITHOUT email or phone!
+    rev_detail = (
+        await client.get(f"/api/jobs/{job_id}/campaigns/{campaign_id}", headers=reviewer.headers)
+    ).json()
+    rev_rd = next(p["rediscovery"] for p in rev_detail["proposals"] if p["kind"] == "REDISCOVERY")
+    assert rev_rd["full_name"] == "Ứng Viên Pool Tốt"
+    assert {"email", "phone"}.isdisjoint(rev_rd)
+    assert "pool.secret@example.com" not in json.dumps(rev_detail)
+    assert "0977666555" not in json.dumps(rev_detail)
+
+    # LangGraph checkpoint holds ZERO candidate PII.
+    with sync_engine().connect() as conn:
+        cp_rows = conn.execute(
+            text("SELECT checkpoint::text, metadata::text FROM checkpoints WHERE thread_id = :tid"),
+            {"tid": campaign_id},
+        ).all()
+        blob_rows = conn.execute(
+            text("SELECT blob FROM checkpoint_blobs WHERE thread_id = :tid"),
+            {"tid": campaign_id},
+        ).all()
+    cp_text = " ".join(f"{r[0]} {r[1]}" for r in cp_rows) + " ".join(
+        (b[0] or b"").decode("utf-8", errors="ignore") for b in blob_rows
+    )
+    assert "pool.secret@example.com" not in cp_text
+    assert "0977666555" not in cp_text
+
+
+async def test_shortfall_what_if_branch_deterministic_zero_llm_and_preserves_job_criteria(
+    client: AsyncClient,
+    recruiter: User,
+    objects: dict[str, bytes],
+    enqueued: list[tuple[str, ...]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tight must-have with empty Talent Pool runs deterministic simulate_criteria_change
+    (0 extra LLM/embedder calls) and proposes WHAT_IF without altering Job criteria."""
+    job_id = make_job(recruiter, objects, confirmed=True)
+    # Add Kubernetes as a 3rd must-have skill on the Job.
+    tight_criteria = {
+        "skills": [
+            {"name": "Python", "must_have": True},
+            {"name": "PostgreSQL", "must_have": True},
+            {"name": "Kubernetes", "must_have": True},
+        ],
+        "min_years_experience": 2,
+        "education": None,
+        "responsibilities": [],
+        "salary_range": None,
+    }
+    query(
+        recruiter,
+        "UPDATE jobs SET criteria = CAST(:c AS jsonb) WHERE id = :id RETURNING id",
+        c=json.dumps(tight_criteria),
+        id=job_id,
+    )
+    run_id = _seed_completed_run(recruiter, job_id)
+    _seed_scored_application(
+        recruiter,
+        objects,
+        job_id,
+        run_id,
+        full_name="Đạt Đủ 3",
+        email="ok3@example.com",
+        skills=["Python", "PostgreSQL", "Kubernetes"],
+        matched=["Python", "PostgreSQL", "Kubernetes"],
+        missing=[],
+        technical_score=90.0,
+        technical_grade=5,
+        soft_skills_score=80.0,
+        experience_score=80.0,
+        total_score=85.5,
+        must_have_coverage=1.0,
+    )
+    for idx in (1, 2):
+        _seed_scored_application(
+            recruiter,
+            objects,
+            job_id,
+            run_id,
+            full_name=f"Thiếu K8s {idx}",
+            email=f"nok8s{idx}@example.com",
+            skills=["Python", "PostgreSQL"],
+            matched=["Python", "PostgreSQL"],
+            missing=["Kubernetes"],
+            technical_score=70.0,
+            technical_grade=4,
+            soft_skills_score=80.0,
+            experience_score=80.0,
+            total_score=74.5,
+            must_have_coverage=round(2 / 3, 4),
+        )
+
+    before_job = query(
+        recruiter,
+        "SELECT criteria, weight_technical, weight_soft_skills, weight_experience"
+        " FROM jobs WHERE id = :id",
+        id=job_id,
+    )[0]
+
+    llm = DispatchingLlm(plans=[{"rationale": "All apps already scored.", "steps": []}])
+    embedder = _Fixed1536Embedder()
+    monkeypatch.setattr(campaigns, "llm_from_env", lambda model, **_: llm)
+    monkeypatch.setattr(campaigns, "embedder_from_env", lambda model, **_: embedder)
+
+    resp = await client.post(
+        f"/api/jobs/{job_id}/campaigns",
+        headers=recruiter.headers,
+        json={"brief": "Tìm 3 ứng viên hoặc gợi ý điều chỉnh tiêu chí", "target_count": 3},
+    )
+    assert resp.status_code == 202
+    campaigns.run_campaign.apply(args=enqueued.pop(0)).get()
+
+    # Only the 1 campaign_plan call ran — simulate_criteria_change made 0 LLM & 0 embedder calls!
+    assert [name for name, _ in llm.calls] == ["campaign_plan"]
+    assert embedder.calls == []
+
+    # Job criteria & weights untouched!
+    after_job = query(
+        recruiter,
+        "SELECT criteria, weight_technical, weight_soft_skills, weight_experience"
+        " FROM jobs WHERE id = :id",
+        id=job_id,
+    )[0]
+    assert after_job == before_job
+
+    detail = (
+        await client.get(f"/api/jobs/{job_id}/campaigns/latest", headers=recruiter.headers)
+    ).json()
+    assert detail["status"] == "AWAITING_DECISION"
+    assert detail["escalation_reason"] is None
+    what_ifs = [p["what_if"] for p in detail["proposals"] if p["kind"] == "WHAT_IF"]
+    assert len(what_ifs) >= 1
+    top = what_ifs[0]
+    assert top["kind"] == "MUST_HAVE"
+    assert top["demoted_skills"] == ["Kubernetes"]
+    assert (top["qualified_before"], top["qualified_after"], top["gain"]) == (1, 3, 2)
+
+
+async def test_multi_round_rediscovery_then_what_if_and_combined_escalation(
+    client: AsyncClient,
+    recruiter: User,
+    objects: dict[str, bytes],
+    enqueued: list[tuple[str, ...]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 1 runs rediscover_candidates; if still short, round 2 runs simulate_criteria_change
+    (producing REDISCOVERY + WHAT_IF, or Escalation when neither resolves the gap)."""
+    # Case A: 1 qualified app + 1 suitable pool candidate + 2 K8s-blocked apps -> target 4.
+    job_id = make_job(recruiter, objects, confirmed=True)
+    tight_criteria = {
+        "skills": [
+            {"name": "Python", "must_have": True},
+            {"name": "PostgreSQL", "must_have": True},
+            {"name": "Kubernetes", "must_have": True},
+        ],
+        "min_years_experience": 2,
+        "education": None,
+        "responsibilities": [],
+        "salary_range": None,
+    }
+    query(
+        recruiter,
+        "UPDATE jobs SET criteria = CAST(:c AS jsonb) WHERE id = :id RETURNING id",
+        c=json.dumps(tight_criteria),
+        id=job_id,
+    )
+    run_id = _seed_completed_run(recruiter, job_id)
+    _seed_scored_application(
+        recruiter,
+        objects,
+        job_id,
+        run_id,
+        full_name="Đạt Sẵn",
+        email="ready@example.com",
+        skills=["Python", "PostgreSQL", "Kubernetes"],
+        matched=["Python", "PostgreSQL", "Kubernetes"],
+        missing=[],
+        technical_score=92.0,
+        technical_grade=5,
+        soft_skills_score=80.0,
+        experience_score=85.0,
+        total_score=88.1,
+        must_have_coverage=1.0,
+    )
+    for idx in (1, 2):
+        _seed_scored_application(
+            recruiter,
+            objects,
+            job_id,
+            run_id,
+            full_name=f"Bị Chặn {idx}",
+            email=f"blocked{idx}@example.com",
+            skills=["Python", "PostgreSQL"],
+            matched=["Python", "PostgreSQL"],
+            missing=["Kubernetes"],
+            technical_score=70.0,
+            technical_grade=4,
+            soft_skills_score=80.0,
+            experience_score=80.0,
+            total_score=74.5,
+            must_have_coverage=round(2 / 3, 4),
+        )
+    _seed_talent_pool_candidate(
+        recruiter,
+        objects,
+        full_name="Pool Đạt Đủ 3",
+        email="pool3@example.com",
+        phone="0966555444",
+        skills=["Python", "PostgreSQL", "Kubernetes"],
+        vec=_unit_vec(0.02),
+    )
+
+    llm_a = DispatchingLlm(
+        plans=[
+            {"rationale": "Check scored state.", "steps": []},
+            {
+                "rationale": "Try Talent Pool first.",
+                "steps": [{"tool": "rediscover_candidates", "reason": "Search Talent Pool"}],
+            },
+        ],
+        score_payload=_high_score_payload(),
+    )
+    monkeypatch.setattr(campaigns, "llm_from_env", lambda model, **_: llm_a)
+    monkeypatch.setattr(
+        campaigns, "embedder_from_env", lambda model, **_: _Fixed1536Embedder(_unit_vec(0.0))
+    )
+
+    resp_a = await client.post(
+        f"/api/jobs/{job_id}/campaigns",
+        headers=recruiter.headers,
+        json={"brief": "Cần 4 ứng viên, kết hợp mọi phương án hợp lệ", "target_count": 4},
+    )
+    assert resp_a.status_code == 202
+    campaigns.run_campaign.apply(args=enqueued.pop(0)).get()
+
+    detail_a = (
+        await client.get(f"/api/jobs/{job_id}/campaigns/latest", headers=recruiter.headers)
+    ).json()
+    assert detail_a["status"] == "AWAITING_DECISION"
+    assert detail_a["escalation_reason"] is None
+    assert detail_a["reflection_count"] == 1
+    kinds_a = {p["kind"] for p in detail_a["proposals"]}
+    assert kinds_a == {"REDISCOVERY", "WHAT_IF"}
+
+    # Case B: Unsuitable pool + off-domain app -> Rediscovery (0) -> What-if (0) -> Escalate.
+    job_b = make_job(recruiter, objects, confirmed=True)
+    run_b = _seed_completed_run(recruiter, job_b)
+    _seed_scored_application(
+        recruiter,
+        objects,
+        job_b,
+        run_b,
+        full_name="Trái Ngành",
+        email="off@example.com",
+        skills=["Excel"],
+        matched=[],
+        missing=["Python", "PostgreSQL"],
+        technical_score=10.0,
+        technical_grade=1,
+        soft_skills_score=20.0,
+        experience_score=10.0,
+        total_score=11.5,
+        must_have_coverage=0.0,
+    )
+    _seed_talent_pool_candidate(
+        recruiter,
+        objects,
+        full_name="Pool Trái Ngành",
+        email="pooloff@example.com",
+        phone="0955444333",
+        skills=["Photoshop"],
+        vec=_unit_vec(0.1),
+    )
+
+    llm_b = DispatchingLlm(
+        plans=[
+            {"rationale": "Check scored state.", "steps": []},
+            {
+                "rationale": "Search Talent Pool.",
+                "steps": [{"tool": "rediscover_candidates", "reason": "Try Talent Pool"}],
+            },
+        ],
+        score_payload=_low_score_payload(),
+    )
+    monkeypatch.setattr(campaigns, "llm_from_env", lambda model, **_: llm_b)
+
+    resp_b = await client.post(
+        f"/api/jobs/{job_b}/campaigns",
+        headers=recruiter.headers,
+        json={"brief": "Tìm 3 ứng viên", "target_count": 3},
+    )
+    assert resp_b.status_code == 202
+    campaigns.run_campaign.apply(args=enqueued.pop(0)).get()
+
+    detail_b = (
+        await client.get(f"/api/jobs/{job_b}/campaigns/latest", headers=recruiter.headers)
+    ).json()
+    assert detail_b["status"] == "AWAITING_DECISION"
+    assert detail_b["escalation_reason"] is not None
+    assert "Talent Rediscovery" in detail_b["escalation_reason"]
+    assert "What-if" in detail_b["escalation_reason"]
+    assert detail_b["proposals"] == []
