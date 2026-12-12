@@ -6,9 +6,11 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.types import Command
 
 from smart_ats_scoring.campaign_agent import (
     MAX_REFLECT_ROUNDS,
+    MAX_REVISE_ROUNDS,
     CampaignEventType,
     CampaignPhase,
     CampaignState,
@@ -39,6 +41,8 @@ class FakeCampaignBackend:
         self.tools_called: list[str] = []
         self.plan_prompts: list[str] = []
         self.checkpoint_final: dict[str, Any] | None = None
+        self.checkpoint_calls: int = 0
+        self.decisions_applied: list[dict[str, Any]] = []
         self.reflection_counts: list[int] = []
 
     def check_guardrails(
@@ -103,6 +107,7 @@ class FakeCampaignBackend:
             + len(rediscovery_candidates)
             + len(what_if_suggestions)
         )
+        self.checkpoint_calls += 1
         self.checkpoint_final = {
             "draft_shortlist_application_ids": list(draft_shortlist_application_ids),
             "rediscovery_candidates": list(rediscovery_candidates),
@@ -114,6 +119,11 @@ class FakeCampaignBackend:
             "proposal_count": total,
         }
         return total, None
+
+    def apply_decision(self, state: CampaignState, decision: Mapping[str, Any]) -> bool:
+        _ = state
+        self.decisions_applied.append(dict(decision))
+        return not bool(decision.get("force_retry"))
 
 
 def _base_context(**overrides: Any) -> dict[str, Any]:
@@ -364,3 +374,172 @@ def test_stalling_planner_respects_max_reflect_rounds_and_rejects_forbidden_tool
     assert backend.checkpoint_final["reflection_count"] == MAX_REFLECT_ROUNDS
     assert backend.checkpoint_final["escalation_code"] == "MAX_REFLECT_ROUNDS"
     assert len(backend.plan_prompts) == MAX_REFLECT_ROUNDS + 1
+
+
+def test_resume_approve_applies_decision_once_without_rerunning_checkpoint() -> None:
+    backend = FakeCampaignBackend(
+        context=_base_context(qualified_count=2),
+        plans=[[]],
+        on_tool={
+            "draft_shortlist": lambda ctx, st, tgt: ToolOutcome(
+                summary={"status": "SUCCEEDED", "selected_count": 2, "qualified_count": 2},
+                draft_application_ids=["app-1", "app-2"],
+                qualified_count=2,
+            )
+        },
+    )
+    graph: Any = build_campaign_graph(backend).compile(checkpointer=MemorySaver())
+    config: dict[str, Any] = {"configurable": {"thread_id": "camp-approve"}}
+    graph.invoke(
+        initial_campaign_state(
+            tenant_id="tenant-1",
+            campaign_id="camp-approve",
+            job_id="job-1",
+            created_by="user-1",
+            brief="Find 2 backend engineers",
+            target_count=2,
+            cost_cap_usd="2.00",
+        ),
+        config=config,
+    )
+    assert backend.checkpoint_calls == 1
+    assert graph.get_state(config).interrupts
+
+    graph.invoke(
+        Command(
+            resume={
+                "decision": "APPROVE",
+                "actor_user_id": "user-2",
+                "accepted_proposal_ids": ["prop-1"],
+            }
+        ),
+        config=config,
+    )
+
+    assert backend.checkpoint_calls == 1
+    assert backend.decisions_applied == [
+        {
+            "decision": "APPROVE",
+            "actor_user_id": "user-2",
+            "accepted_proposal_ids": ["prop-1"],
+        }
+    ]
+    final_state = graph.get_state(config)
+    assert not final_state.next
+    assert final_state.values["stop_status"] == "APPROVED"
+
+
+def test_resume_reject_applies_decision_without_rerunning_checkpoint() -> None:
+    backend = FakeCampaignBackend(
+        context=_base_context(qualified_count=2),
+        plans=[[]],
+    )
+    graph: Any = build_campaign_graph(backend).compile(checkpointer=MemorySaver())
+    config: dict[str, Any] = {"configurable": {"thread_id": "camp-reject"}}
+    graph.invoke(
+        initial_campaign_state(
+            tenant_id="tenant-1",
+            campaign_id="camp-reject",
+            job_id="job-1",
+            created_by="user-1",
+            brief="Find 2 backend engineers",
+            target_count=2,
+            cost_cap_usd="2.00",
+        ),
+        config=config,
+    )
+    assert backend.checkpoint_calls == 1
+
+    graph.invoke(
+        Command(resume={"decision": "REJECT", "actor_user_id": "user-2"}),
+        config=config,
+    )
+
+    assert backend.checkpoint_calls == 1
+    assert backend.decisions_applied == [{"decision": "REJECT", "actor_user_id": "user-2"}]
+    final_state = graph.get_state(config)
+    assert not final_state.next
+    assert final_state.values["stop_status"] == "REJECTED"
+
+
+def test_resume_revise_resets_turn_replans_with_new_brief_and_reaches_new_checkpoint() -> None:
+    assert MAX_REVISE_ROUNDS == 3
+    suggestions = [
+        {
+            "kind": "MUST_HAVE",
+            "demoted_skills": ["Kubernetes"],
+            "weights_before": None,
+            "weights": None,
+            "qualified_before": 1,
+            "qualified_after": 3,
+            "gain": 2,
+            "newly_qualified_application_ids": ["app-2", "app-3"],
+        }
+    ]
+    backend = FakeCampaignBackend(
+        context=_base_context(qualified_count=1, must_have_blocked_count=2),
+        plans=[
+            [{"tool": "simulate_criteria_change", "reason": "Check tight criteria"}],
+            [{"tool": "run_scoring", "reason": "Score with updated criteria"}],
+        ],
+        on_tool={
+            "simulate_criteria_change": lambda ctx, st, tgt: ToolOutcome(
+                summary={"status": "SUCCEEDED", "suggestion_count": 1},
+                what_if_suggestions=suggestions,
+            ),
+            "run_scoring": lambda ctx, st, tgt: (
+                ctx.update({"unscored_active_count": 0, "qualified_count": 3}),
+                ToolOutcome(summary={"status": "SUCCEEDED", "scored": 3}, scoring_run_id="run-2"),
+            )[1],
+            "draft_shortlist": lambda ctx, st, tgt: ToolOutcome(
+                summary={"status": "SUCCEEDED", "selected_count": 3, "qualified_count": 3},
+                draft_application_ids=["app-1", "app-2", "app-3"],
+                qualified_count=3,
+            ),
+        },
+    )
+    graph: Any = build_campaign_graph(backend).compile(checkpointer=MemorySaver())
+    config: dict[str, Any] = {"configurable": {"thread_id": "camp-revise"}}
+    graph.invoke(
+        initial_campaign_state(
+            tenant_id="tenant-1",
+            campaign_id="camp-revise",
+            job_id="job-1",
+            created_by="user-1",
+            brief="Initial strict brief",
+            target_count=3,
+            cost_cap_usd="2.00",
+        ),
+        config=config,
+    )
+    assert backend.checkpoint_calls == 1
+    assert backend.checkpoint_final is not None
+    assert len(backend.checkpoint_final["what_if_suggestions"]) == 1
+
+    # Recruiter relaxed must-have criteria on the Job and sent REVISE with an updated Brief.
+    backend.context.update({"must_have_count": 2, "unscored_active_count": 3, "qualified_count": 0})
+    graph.invoke(
+        Command(
+            resume={
+                "decision": "REVISE",
+                "brief": "Prioritize Python & PostgreSQL; Kubernetes is nice-to-have",
+                "revision_count": 1,
+            }
+        ),
+        config=config,
+    )
+
+    assert backend.checkpoint_calls == 2
+    assert backend.checkpoint_final is not None
+    assert backend.checkpoint_final["draft_shortlist_application_ids"] == [
+        "app-1",
+        "app-2",
+        "app-3",
+    ]
+    assert backend.checkpoint_final["what_if_suggestions"] == []
+    assert backend.checkpoint_final["reflection_count"] == 0
+    assert "Prioritize Python & PostgreSQL" in backend.plan_prompts[-1]
+    resumed_state = graph.get_state(config)
+    assert resumed_state.interrupts
+    assert resumed_state.values["revision_count"] == 1
+    assert resumed_state.values["reflection_count"] == 0

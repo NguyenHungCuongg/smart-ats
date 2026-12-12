@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from httpx import ASGITransport, AsyncClient, Response
 
-from app import jobs, rediscovery, scoring_runs, storage, uploads
+from app import campaigns, jobs, rediscovery, scoring_runs, storage, uploads
 from app.main import app
 from smart_ats_scoring import pricing
 from tests.test_jobs import CONFIRMATION, User, make_user
@@ -34,6 +34,8 @@ def objects(monkeypatch: pytest.MonkeyPatch) -> dict[str, bytes]:
         scoring_runs.score_application,
         scoring_runs.generate_interview_questions,
         rediscovery.score_candidate,
+        campaigns.run_campaign,
+        campaigns.resume_campaign,
     ):
         monkeypatch.setattr(task, "delay", lambda *args: None)
     monkeypatch.setenv("LLM_REASONING_MODEL", MODEL)
@@ -364,7 +366,23 @@ MATRIX: list[tuple[str, dict[str, str], list[Probe] | str]] = [
             ),
         ],
     ),
-    ("Kích hoạt Agent & Recruiter Decision (FR-A0)", {"REVIEWER": DENIED}, "FR-A0"),
+    (
+        "Kích hoạt Agent & Recruiter Decision (FR-A0)",
+        {"REVIEWER": DENIED},
+        [
+            call(
+                "POST",
+                "/api/jobs/{job}/campaigns",
+                json={"brief": "Find top 3 backend engineers"},
+            ),
+            call("POST", f"/api/jobs/{{job}}/campaigns/{uuid.uuid4()}/cancel"),
+            call(
+                "POST",
+                f"/api/jobs/{{job}}/campaigns/{uuid.uuid4()}/decision",
+                json={"decision": "APPROVE"},
+            ),
+        ],
+    ),
     (
         "Xem Fit-Gap Report & điểm số",
         {"REVIEWER": ASSIGNED},
@@ -545,3 +563,45 @@ async def test_assigned_reviewer_reads_interview_questions_and_unassigned_gets_4
         f"/api/jobs/{unassigned}/scoring-runs/latest", headers=reviewer.headers
     )
     assert missing.status_code == 404
+
+
+@pytest.mark.cross_tenant
+async def test_other_tenants_campaign_endpoints_return_404(
+    client: AsyncClient, recruiter: User, job: str
+) -> None:
+    """Another Tenant receives 404 on every Campaign endpoint (FR-A0, SAD §4.3)."""
+    created = await client.post(
+        f"/api/jobs/{job}/campaigns",
+        headers=recruiter.headers,
+        json={"brief": "Find top 3 Python engineers"},
+    )
+    assert created.status_code == 202
+    campaign_id = created.json()["id"]
+    other = make_user()
+
+    assert (
+        await client.post(
+            f"/api/jobs/{job}/campaigns",
+            headers=other.headers,
+            json={"brief": "Cross-tenant attempt"},
+        )
+    ).status_code == 404
+    assert (
+        await client.get(f"/api/jobs/{job}/campaigns", headers=other.headers)
+    ).status_code == 404
+    assert (
+        await client.get(f"/api/jobs/{job}/campaigns/latest", headers=other.headers)
+    ).status_code == 404
+    assert (
+        await client.get(f"/api/jobs/{job}/campaigns/{campaign_id}", headers=other.headers)
+    ).status_code == 404
+    assert (
+        await client.post(f"/api/jobs/{job}/campaigns/{campaign_id}/cancel", headers=other.headers)
+    ).status_code == 404
+    assert (
+        await client.post(
+            f"/api/jobs/{job}/campaigns/{campaign_id}/decision",
+            headers=other.headers,
+            json={"decision": "APPROVE"},
+        )
+    ).status_code == 404

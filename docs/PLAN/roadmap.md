@@ -24,15 +24,15 @@
 
 ## 2. Tổng quan Giai đoạn
 
-| Giai đoạn                              | Trạng thái                                                      |
-| -------------------------------------- | --------------------------------------------------------------- |
-| **0. Nền tảng dự án**                  | ✅                                                              |
-| **1. Vertical Slice**                  | ✅ phần kỹ thuật & tập dev (còn báo cáo §3.1)                   |
-| **2. Chất lượng chấm điểm & ATS lõi**  | 🔄 đang thực hiện (§3.2)                                        |
-| **3. Hoàn thiện ATS**                  | 🔄 đang thực hiện (§3.3; đã xong FR-A1.4, FR-A1.6, FR-A3.3–3.5) |
-| **4. Agent**                           | ⬜                                                              |
-| **5. Thực nghiệm chính thức & gia cố** | ⬜                                                              |
-| **6. Hoàn thiện & bảo vệ**             | ⬜                                                              |
+| Giai đoạn                              | Trạng thái                                                             |
+| -------------------------------------- | ---------------------------------------------------------------------- |
+| **0. Nền tảng dự án**                  | ✅                                                                     |
+| **1. Vertical Slice**                  | ✅ phần kỹ thuật & tập dev (còn báo cáo §3.1)                          |
+| **2. Chất lượng chấm điểm & ATS lõi**  | 🔄 đang thực hiện (§3.2)                                               |
+| **3. Hoàn thiện ATS**                  | 🔄 đang thực hiện (§3.3; đã xong FR-A1.4, FR-A1.6, FR-A3.3–3.5)        |
+| **4. Agent**                           | 🔄 đang thực hiện (§3.4; đã xong kỹ thuật FR-A0 & Experiment 3 runner) |
+| **5. Thực nghiệm chính thức & gia cố** | ⬜                                                                     |
+| **6. Hoàn thiện & bảo vệ**             | ⬜                                                                     |
 
 Mỗi giai đoạn chia thành ba workstream: **Nền tảng** (backend, bảo mật, pipeline ATS), **AI & Thực nghiệm** (extract, chấm điểm, agent, eval harness), **Dữ liệu & Báo cáo**.
 
@@ -149,16 +149,16 @@ Phần không cần nhãn (workstream Nền tảng, cùng retry, idempotency và
 
 ### 3.4. GĐ 4 — Agent
 
-- LangGraph Plan/Act/Reflect; tool kèm capability check; Postgres checkpointer với interrupt/resume (FR-A0, ADR-0004).
-- What-if (`simulate_criteria_change`); giao diện Checkpoint và Recruiter Decision.
-- Baseline workflow cho Experiment 3; test bất biến của Agent.
-- Tuyển người tham gia usability test (NFR-USE-01) và viết kịch bản test.
-- Báo cáo: phần Agent trong chương Thiết kế.
+- ✅ LangGraph Plan/Act/Reflect (`smart_ats_scoring.campaign_agent`); tool kèm capability check; Postgres checkpointer với `interrupt()` / `Command(resume=...)` (FR-A0, ADR-0004; #159–#161).
+- ✅ Nhánh phục hồi `rediscover_candidates` & What-if tất định (`simulate_criteria_change`); giao diện Checkpoint, Recruiter Decision (`APPROVE` / `REVISE` / `REJECT`), tự động hết hạn Checkpoint qua `beat`, lịch sử Campaign và kiểm thử RBAC FR-A0 (#158, #160, #161).
+- ✅ Bộ kịch bản, Baseline workflow & Agent runner cho Experiment 3 (`packages/eval`); test bất biến của Agent (#158, #160, #161).
+- ⬜ Tuyển người tham gia usability test (NFR-USE-01) và viết kịch bản test.
+- ⬜ Báo cáo: phần Agent trong chương Thiết kế.
 
 **Tiêu chí hoàn thành:**
 
-- Experiment 3 chạy đủ kịch bản trên tập dev.
-- Test bất biến pass.
+- 🔄 Experiment 3 chạy đủ 12 kịch bản trên tập dev (đã hoàn thiện runner & test xác định; chờ lượt chạy API trên tập dev).
+- ✅ Test bất biến pass (0 vi phạm FR-A0, RBAC matrix đã gỡ skip FR-A0).
 
 ### 3.5. GĐ 5 — Thực nghiệm chính thức & gia cố
 

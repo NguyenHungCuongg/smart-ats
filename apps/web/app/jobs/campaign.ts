@@ -7,6 +7,9 @@ export const CAMPAIGN_TARGET_MIN = 1;
 export const CAMPAIGN_TARGET_MAX = 50;
 export const CAMPAIGN_COST_CAP_DEFAULT = 2;
 export const CAMPAIGN_COST_CAP_MAX = 1000;
+export const CAMPAIGN_MAX_REVISE_ROUNDS = 3;
+
+export type CampaignDecision = "APPROVE" | "REVISE" | "REJECT";
 
 export type CampaignStatus =
   | "PLANNING"
@@ -128,7 +131,7 @@ export type CampaignProposal = {
   what_if?: WhatIfProposalDetails | null;
 };
 
-export type CampaignDetail = {
+export type CampaignSummary = {
   id: string;
   job_id: string;
   brief: string;
@@ -146,6 +149,9 @@ export type CampaignDetail = {
   checkpoint_at: string | null;
   finished_at: string | null;
   updated_at: string;
+};
+
+export type CampaignDetail = CampaignSummary & {
   events: CampaignEvent[];
   proposals: CampaignProposal[];
 };
@@ -209,6 +215,69 @@ export type CampaignCancelErrorKey = "conflict" | "failed";
 
 export function campaignCancelError(status: number): CampaignCancelErrorKey {
   return status === 409 ? "conflict" : "failed";
+}
+
+export type CampaignDecisionErrorKey =
+  | "budgetExceeded"
+  | "maxRevisions"
+  | "jobArchived"
+  | "invalidStage"
+  | "applicationNotFound"
+  | "candidateNotEligible"
+  | "candidateAlreadyApplied"
+  | "conflict"
+  | "invalid"
+  | "unpricedModel"
+  | "failed";
+
+export function campaignDecisionError(
+  status: number,
+  code?: string | null,
+): CampaignDecisionErrorKey {
+  if (status === 402) return "budgetExceeded";
+  if (status === 503) return "unpricedModel";
+  if (status === 422) return "invalid";
+  if (status === 409) {
+    if (code === "MAX_REVISIONS_REACHED") return "maxRevisions";
+    if (code === "JOB_ARCHIVED") return "jobArchived";
+    if (code === "INVALID_STAGE_TRANSITION" || code === "STAGE_CONFLICT") return "invalidStage";
+    if (code === "APPLICATION_NOT_FOUND") return "applicationNotFound";
+    if (code === "CANDIDATE_NOT_ELIGIBLE") return "candidateNotEligible";
+    if (code === "CANDIDATE_ALREADY_APPLIED") return "candidateAlreadyApplied";
+    return "conflict";
+  }
+  return "failed";
+}
+
+/** Proposal IDs selectable by a Recruiter on APPROVE (SHORTLIST + REDISCOVERY). */
+export function selectableProposalIds(proposals: readonly CampaignProposal[]): string[] {
+  return proposals
+    .filter((p) => p.kind === "SHORTLIST" || p.kind === "REDISCOVERY")
+    .map((p) => p.id);
+}
+
+/** Immutably toggle one proposal ID in the Checkpoint selection set. */
+export function toggleProposalId(selected: ReadonlySet<string>, id: string): Set<string> {
+  const next = new Set(selected);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  return next;
+}
+
+/** Whether a Campaign at Checkpoint still has REVISE budget remaining (FR-A0: max 3). */
+export function canReviseCampaign(
+  campaign: Pick<CampaignDetail, "status" | "revision_count">,
+): boolean {
+  return (
+    campaign.status === "AWAITING_DECISION" && campaign.revision_count < CAMPAIGN_MAX_REVISE_ROUNDS
+  );
+}
+
+/** Whether a REJECTED Campaign was auto-expired after 14 days without a Recruiter Decision. */
+export function isExpiredCheckpoint(campaign: Pick<CampaignDetail, "status" | "events">): boolean {
+  if (campaign.status !== "REJECTED") return false;
+  const latestDecision = campaign.events.findLast((ev) => ev.type === "DECISION");
+  return latestDecision?.payload?.reason === "CHECKPOINT_EXPIRED";
 }
 
 export function knownCampaignTool(name: unknown): CampaignToolName | null {

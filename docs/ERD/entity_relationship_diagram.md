@@ -200,17 +200,17 @@ Index `(tenant_id, email)`: tìm lời mời đang chờ của một email.
 
 ### `application_stage_history` — chỉ append
 
-| Cột            | Kiểu                      | Ghi chú                                                                                                         |
-| -------------- | ------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| id             | uuid PK                   |                                                                                                                 |
-| tenant_id      | uuid NN                   |                                                                                                                 |
-| application_id | uuid FK → applications NN |                                                                                                                 |
-| from_stage     | text                      | `NULL` khi tạo mới                                                                                              |
-| to_stage       | text NN                   |                                                                                                                 |
-| changed_by     | uuid FK → users           | `NULL` chỉ khi tạo qua Public Apply; thay đổi do Agent đề xuất được áp dụng dưới tên Recruiter đã ra quyết định |
-| campaign_id    | uuid FK → campaigns       | có giá trị khi được áp dụng từ một Recruiter Decision                                                           |
-| note           | text                      |                                                                                                                 |
-| changed_at     | timestamptz NN            |                                                                                                                 |
+| Cột            | Kiểu                      | Ghi chú                                                                                                                          |
+| -------------- | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| id             | uuid PK                   |                                                                                                                                  |
+| tenant_id      | uuid NN                   |                                                                                                                                  |
+| application_id | uuid FK → applications NN |                                                                                                                                  |
+| from_stage     | text                      | `NULL` khi tạo mới                                                                                                               |
+| to_stage       | text NN                   |                                                                                                                                  |
+| changed_by     | uuid FK → users           | `NULL` chỉ khi tạo qua Public Apply; thay đổi do Agent đề xuất được áp dụng dưới tên Recruiter đã ra quyết định                  |
+| campaign_id    | uuid FK → campaigns       | có giá trị khi được áp dụng từ một Recruiter Decision (`APPROVE`), khóa ngoại ghép `(tenant_id, campaign_id)` (migration `0021`) |
+| note           | text                      |                                                                                                                                  |
+| changed_at     | timestamptz NN            |                                                                                                                                  |
 
 ### `upload_batches`
 
@@ -488,18 +488,18 @@ Ngắt kết nối thì xóa dòng; Channel Post đã đăng vẫn giữ.
 
 ### `audit_logs` — RLS, chỉ append (`ats_app` chỉ có `INSERT` và `SELECT`)
 
-| Cột                    | Kiểu             | Ghi chú                                                                                                                                                          |
-| ---------------------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| id                     | uuid PK          |                                                                                                                                                                  |
-| tenant_id              | uuid NN          |                                                                                                                                                                  |
-| actor_type             | text NN          | `USER`, `AGENT`, `SYSTEM`, `PUBLIC`; `CHECK ((actor_type IN ('USER', 'AGENT')) = (actor_user_id IS NOT NULL))`                                                   |
-| actor_user_id          | uuid FK → users  | khóa ngoại ghép `(tenant_id, actor_user_id)` tới `users`; cột `campaign_id` (uuid FK → `campaigns`) sẽ thêm cùng bảng `campaigns` ở FR-A0                        |
-| action                 | text NN          | tập đóng `<đối tượng>.<động từ>`, ví dụ `job.created`, `application.stage_changed`                                                                               |
-| entity_type, entity_id | text NN, uuid NN | đối tượng đa hình (`job`, `application`, `invitation`, `member`), không khóa ngoại trên `entity_id`; index `(tenant_id, entity_type, entity_id, created_at, id)` |
-| before, after          | jsonb            | chỉ chứa id, enum, số, boolean và criteria/trọng số của Job; không chứa PII hay văn bản tự do                                                                    |
-| request_id             | text             |                                                                                                                                                                  |
-| ip                     | inet             |                                                                                                                                                                  |
-| created_at             | timestamptz NN   |                                                                                                                                                                  |
+| Cột                    | Kiểu             | Ghi chú                                                                                                                                                                                     |
+| ---------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| id                     | uuid PK          |                                                                                                                                                                                             |
+| tenant_id              | uuid NN          |                                                                                                                                                                                             |
+| actor_type             | text NN          | `USER`, `AGENT`, `SYSTEM`, `PUBLIC`; `CHECK ((actor_type IN ('USER', 'AGENT')) = (actor_user_id IS NOT NULL))`                                                                              |
+| actor_user_id          | uuid FK → users  | khóa ngoại ghép `(tenant_id, actor_user_id)` tới `users`; cột `campaign_id` (uuid, khóa ngoại ghép `(tenant_id, campaign_id)` → `campaigns`) liên kết các thao tác thuộc Campaign của FR-A0 |
+| action                 | text NN          | tập đóng `<đối tượng>.<động từ>`, ví dụ `job.created`, `application.stage_changed`                                                                                                          |
+| entity_type, entity_id | text NN, uuid NN | đối tượng đa hình (`job`, `application`, `invitation`, `member`), không khóa ngoại trên `entity_id`; index `(tenant_id, entity_type, entity_id, created_at, id)`                            |
+| before, after          | jsonb            | chỉ chứa id, enum, số, boolean và criteria/trọng số của Job; không chứa PII hay văn bản tự do                                                                                               |
+| request_id             | text             |                                                                                                                                                                                             |
+| ip                     | inet             |                                                                                                                                                                                             |
+| created_at             | timestamptz NN   |                                                                                                                                                                                             |
 
 ### `platform_audit_logs` — _không RLS_, chỉ System Admin
 

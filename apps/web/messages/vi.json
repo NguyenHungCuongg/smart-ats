@@ -663,6 +663,10 @@
       "campaignStarted": "{actor} đã khởi chạy Campaign Smart Recruitment Agent (mục tiêu: {target}).",
       "campaignCheckpointReached": "{actor} đã dừng Campaign tại Checkpoint ({count} đề xuất).",
       "campaignEscalated": "{actor} đã dừng Campaign tại Checkpoint (Escalation).",
+      "campaignApproved": "{actor} đã phê duyệt Campaign ({shortlisted} vào Shortlist, {rediscovery} từ Talent Pool).",
+      "campaignRevised": "{actor} đã yêu cầu chạy lại Campaign (lượt chỉnh sửa {revision}).",
+      "campaignRejected": "{actor} đã từ chối Campaign, không thay đổi dữ liệu ATS.",
+      "campaignExpired": "{actor} đã tự động đóng Checkpoint do quá hạn 14 ngày không có quyết định.",
       "campaignCancelled": "{actor} đã hủy Campaign.",
       "campaignFailed": "{actor} đã dừng Campaign do lỗi ({error})."
     },
@@ -848,6 +852,51 @@
     "cancelError": {
       "conflict": "Campaign này đã kết thúc trước đó.",
       "failed": "Không thể hủy Campaign. Vui lòng thử lại."
-    }
+    },
+    "selectProposal": "Chọn {name} để áp dụng khi Approve",
+    "selectedSummary": "Đã chọn: {selected} / {total}",
+    "proposalAccepted": "Đã áp dụng",
+    "proposalDeclined": "Không áp dụng",
+    "decisionTitle": "Quyết định của Recruiter",
+    "decisionArchivedNote": "Job đã lưu trữ nên không thể gửi quyết định tại Checkpoint.",
+    "approve": "Approve ({count})",
+    "approveNone": "Approve",
+    "approving": "Đang áp dụng…",
+    "reject": "Reject",
+    "rejecting": "Đang từ chối…",
+    "reviseBriefLabel": "Cập nhật Campaign Brief (có thể giữ nguyên nếu bạn vừa sửa criteria/trọng số Job)",
+    "reviseBriefPlaceholder": "Điều chỉnh yêu cầu cho lượt lập kế hoạch kế tiếp…",
+    "revise": "Revise & chạy lại",
+    "revising": "Đang khởi chạy lượt mới…",
+    "revisionSummary": "Lượt Revise: {used} / {max}",
+    "maxRevisionsReached": "Campaign đã chạm giới hạn tối đa {max} lượt Revise. Hãy Approve, Reject hoặc tạo Campaign mới.",
+    "approvedBanner": "Campaign đã được phê duyệt. Các đề xuất Shortlist và Talent Rediscovery được chọn đã được áp dụng dưới tên Recruiter ra quyết định.",
+    "rejectedBanner": "Campaign đã bị từ chối. Không có Application, Candidate hay tiêu chí Job nào bị thay đổi.",
+    "expiredBanner": "Checkpoint đã tự động hết hạn sau 14 ngày không nhận được quyết định. Dữ liệu tuyển dụng không bị thay đổi.",
+    "decisionEvent": {
+      "APPROVE": "Đã phê duyệt ({shortlisted} vào Shortlist, {rediscovery} từ Talent Pool)",
+      "REVISE": "Yêu cầu Revise (lượt {revision})",
+      "REJECT": "Đã từ chối — không thay đổi ATS",
+      "EXPIRED": "Tự động hết hạn sau {days} ngày không có quyết định"
+    },
+    "decisionError": {
+      "budgetExceeded": "Đã hết ngân sách AI tháng nên không thể chạy lượt Revise mới.",
+      "maxRevisions": "Campaign đã chạm giới hạn số lượt Revise tối đa.",
+      "jobArchived": "Job đã lưu trữ nên không thể gửi quyết định.",
+      "invalidStage": "Có Application được chọn đã thay đổi Stage sau Checkpoint hoặc đang ở HIRED/REJECTED nên không thể chuyển sang SHORTLISTED.",
+      "applicationNotFound": "Có Application được chọn không còn tồn tại trên Job này.",
+      "candidateNotEligible": "Có ứng viên Rediscovery được chọn không còn đủ điều kiện trong Talent Pool.",
+      "candidateAlreadyApplied": "Có ứng viên Rediscovery được chọn đã có Application cho Job này.",
+      "conflict": "Campaign không còn ở trạng thái chờ quyết định.",
+      "invalid": "Danh sách đề xuất hoặc Campaign Brief không hợp lệ.",
+      "unpricedModel": "Model AI chưa có đủ cấu hình giá và ngưỡng embedding.",
+      "failed": "Không thể thực hiện quyết định. Vui lòng thử lại."
+    },
+    "historyTitle": "Lịch sử Campaign ({count})",
+    "historyView": "Xem chi tiết",
+    "historyViewing": "Đang xem",
+    "historyBackToLatest": "Quay lại Campaign mới nhất",
+    "historyViewingBanner": "Đang xem lại một Campaign trong lịch sử (chỉ đọc).",
+    "historyRevisions": "{count} lượt Revise"
   }
 }

@@ -36,6 +36,7 @@ def test_check_loads_every_task_module_itself() -> None:
     assert out.stdout.strip() == str(
         [
             "apply.parse_cv",
+            "campaigns.resume_campaign",
             "campaigns.run_campaign",
             "emails.send_email",
             "jobs.parse",
@@ -52,6 +53,8 @@ def test_check_loads_every_task_module_itself() -> None:
 def test_every_tenant_task_is_redelivered_if_its_worker_dies(worker: Celery) -> None:
     for name in (
         "apply.parse_cv",
+        "campaigns.resume_campaign",
+        "campaigns.run_campaign",
         "jobs.parse",
         "uploads.parse_cv",
         "scoring_runs.generate_interview_questions",

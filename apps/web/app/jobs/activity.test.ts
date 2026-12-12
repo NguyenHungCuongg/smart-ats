@@ -502,6 +502,40 @@ test("formats Campaign Job actions in Vietnamese and English", () => {
   expect(render(cancelled, "vi")).toBe("Nguyễn Văn An đã hủy Campaign.");
   expect(render(cancelled, "en")).toBe("Nguyễn Văn An cancelled the Campaign.");
 
+  const approved = makeEntry("job.campaign_approved", {
+    after: { shortlisted_count: 2, rediscovery_added_count: 1 },
+  });
+  expect(render(approved, "vi")).toBe(
+    "Nguyễn Văn An đã phê duyệt Campaign (2 vào Shortlist, 1 từ Talent Pool).",
+  );
+  expect(render(approved, "en")).toBe(
+    "Nguyễn Văn An approved the Campaign (2 shortlisted, 1 added from Talent Pool).",
+  );
+
+  const revised = makeEntry("job.campaign_revised", { after: { revision_count: 2 } });
+  expect(render(revised, "vi")).toBe(
+    "Nguyễn Văn An đã yêu cầu chạy lại Campaign (lượt chỉnh sửa 2).",
+  );
+  expect(render(revised, "en")).toBe("Nguyễn Văn An requested a Campaign revision (round 2).");
+
+  const rejected = makeEntry("job.campaign_rejected");
+  expect(render(rejected, "vi")).toBe(
+    "Nguyễn Văn An đã từ chối Campaign, không thay đổi dữ liệu ATS.",
+  );
+  expect(render(rejected, "en")).toBe("Nguyễn Văn An rejected the Campaign with no ATS changes.");
+
+  const expired = makeEntry("job.campaign_expired", {
+    actor_type: "SYSTEM",
+    actor: null,
+    after: { reason: "CHECKPOINT_EXPIRED" },
+  });
+  expect(render(expired, "vi")).toBe(
+    "Hệ thống đã tự động đóng Checkpoint do quá hạn 14 ngày không có quyết định.",
+  );
+  expect(render(expired, "en")).toBe(
+    "System expired the Campaign Checkpoint after 14 days without a decision.",
+  );
+
   const failed = makeEntry("job.campaign_failed", {
     actor_type: "SYSTEM",
     actor: null,

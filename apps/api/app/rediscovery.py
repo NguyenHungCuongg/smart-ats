@@ -1046,25 +1046,42 @@ async def _carry_over_rediscovery_scores(
     created: Sequence[RediscoveryApplicationCreated],
 ) -> None:
     """Attach SCORED Rediscovery assessments onto the Job's Scoring Run / Score Results (US 21)."""
-    app_by_cand = {item.candidate_id: item.application_id for item in created}
-    scored_rows = (
-        await db.execute(
-            text(
-                "SELECT candidate_id, cv_document_id, weights, criteria_snapshot, model,"
-                "  embedding_model, prompt_version, rubric_version, technical_score,"
-                "  soft_skills_score, experience_score, must_have_coverage, must_have_detail,"
-                "  experience_detail, total_score, rubric_grades, fit_gap_report,"
-                "  grounding_rate, enqueued_at"
-                " FROM rediscovery_scores"
-                " WHERE job_id = :job_id AND candidate_id = ANY(CAST(:ids AS uuid[]))"
-                "  AND status = 'SCORED'"
-            ),
-            {"job_id": job_id, "ids": list(app_by_cand)},
+    await db.run_sync(
+        lambda sync_session: carry_over_rediscovery_scores_sync(
+            sync_session, tenant_id, job_id, user_id, created
         )
+    )
+
+
+def carry_over_rediscovery_scores_sync(
+    session: Session,
+    tenant_id: uuid.UUID,
+    job_id: uuid.UUID,
+    user_id: uuid.UUID,
+    created: Sequence[RediscoveryApplicationCreated],
+    *,
+    campaign_id: uuid.UUID | None = None,
+) -> None:
+    """Sync mirror of `_carry_over_rediscovery_scores` for Campaign APPROVE (FR-A0, US 21)."""
+    if not created:
+        return
+    app_by_cand = {item.candidate_id: item.application_id for item in created}
+    scored_rows = session.execute(
+        text(
+            "SELECT candidate_id, cv_document_id, weights, criteria_snapshot, model,"
+            "  embedding_model, prompt_version, rubric_version, technical_score,"
+            "  soft_skills_score, experience_score, must_have_coverage, must_have_detail,"
+            "  experience_detail, total_score, rubric_grades, fit_gap_report,"
+            "  grounding_rate, enqueued_at"
+            " FROM rediscovery_scores"
+            " WHERE job_id = :job_id AND candidate_id = ANY(CAST(:ids AS uuid[]))"
+            "  AND status = 'SCORED'"
+        ),
+        {"job_id": job_id, "ids": list(app_by_cand)},
     ).all()
     if not scored_rows:
         return
-    running = await db.scalar(
+    running = session.scalar(
         text(
             "SELECT EXISTS (SELECT 1 FROM scoring_runs WHERE job_id = :id AND status = 'RUNNING')"
         ),
@@ -1073,16 +1090,14 @@ async def _carry_over_rediscovery_scores(
     if running:
         return
 
-    latest_run = (
-        await db.execute(
-            text(
-                "SELECT id, weights, criteria_snapshot, model, embedding_model,"
-                "  prompt_version, rubric_version"
-                " FROM scoring_runs WHERE job_id = :job_id"
-                " ORDER BY created_at DESC, id DESC LIMIT 1"
-            ),
-            {"job_id": job_id},
-        )
+    latest_run = session.execute(
+        text(
+            "SELECT id, weights, criteria_snapshot, model, embedding_model,"
+            "  prompt_version, rubric_version"
+            " FROM scoring_runs WHERE job_id = :job_id"
+            " ORDER BY created_at DESC, id DESC LIMIT 1"
+        ),
+        {"job_id": job_id},
     ).one_or_none()
 
     run_id_by_key: dict[tuple[str, str, str, str, str, str], uuid.UUID] = {}
@@ -1093,33 +1108,33 @@ async def _carry_over_rediscovery_scores(
         key = _snapshot_key(rs)
         run_id = run_id_by_key.get(key)
         if run_id is None:
-            run_id = (
-                await db.execute(
-                    text(
-                        "INSERT INTO scoring_runs (tenant_id, job_id, trigger_mode, weights,"
-                        "  criteria_snapshot, model, embedding_model, prompt_version,"
-                        "  rubric_version, status, created_by, completed_at)"
-                        " VALUES (:tenant_id, :job_id, 'MANUAL', CAST(:weights AS jsonb),"
-                        "  CAST(:criteria AS jsonb), :model, :embedding_model, :prompt_version,"
-                        "  :rubric_version, 'COMPLETED', :user_id, now())"
-                        " RETURNING id"
-                    ),
-                    {
-                        "tenant_id": tenant_id,
-                        "job_id": job_id,
-                        "weights": json.dumps(rs.weights),
-                        "criteria": json.dumps(rs.criteria_snapshot),
-                        "model": rs.model,
-                        "embedding_model": rs.embedding_model,
-                        "prompt_version": rs.prompt_version,
-                        "rubric_version": rs.rubric_version,
-                        "user_id": user_id,
-                    },
-                )
+            run_id = session.execute(
+                text(
+                    "INSERT INTO scoring_runs (tenant_id, job_id, campaign_id, trigger_mode,"
+                    "  weights, criteria_snapshot, model, embedding_model, prompt_version,"
+                    "  rubric_version, status, created_by, completed_at)"
+                    " VALUES (:tenant_id, :job_id, :campaign_id, 'MANUAL',"
+                    "  CAST(:weights AS jsonb), CAST(:criteria AS jsonb), :model,"
+                    "  :embedding_model, :prompt_version, :rubric_version, 'COMPLETED',"
+                    "  :user_id, now())"
+                    " RETURNING id"
+                ),
+                {
+                    "tenant_id": tenant_id,
+                    "job_id": job_id,
+                    "campaign_id": campaign_id,
+                    "weights": json.dumps(rs.weights),
+                    "criteria": json.dumps(rs.criteria_snapshot),
+                    "model": rs.model,
+                    "embedding_model": rs.embedding_model,
+                    "prompt_version": rs.prompt_version,
+                    "rubric_version": rs.rubric_version,
+                    "user_id": user_id,
+                },
             ).scalar_one()
             run_id_by_key[key] = run_id
 
-        await db.execute(
+        session.execute(
             text(
                 "INSERT INTO score_results (tenant_id, scoring_run_id, application_id,"
                 "  cv_document_id, status, technical_score, soft_skills_score,"

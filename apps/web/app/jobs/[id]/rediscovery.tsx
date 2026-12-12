@@ -1,7 +1,7 @@
 "use client";
 
 import { useLocale, useTranslations } from "next-intl";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { apiFetch } from "../../auth";
 import { Badge } from "../../badge";
@@ -35,6 +35,7 @@ import { RESULT_ERRORS, ScoreBreakdown } from "./scoring";
 export function Rediscovery({
   job,
   editable,
+  syncVersion = 0,
   onAdded,
   onActivity,
   initialCandidates = null,
@@ -43,6 +44,8 @@ export function Rediscovery({
   job: Job;
   /** False when the Job is ARCHIVED (read-only). */
   editable: boolean;
+  /** Bumped by sibling sections (e.g. Campaign APPROVE) to refresh loaded pool state. */
+  syncVersion?: number;
   /** Called after adding Candidates so sibling Pipeline, Scoring and Activity sections reload. */
   onAdded?: () => void;
   /** Called when Top K scoring starts or retries so the Job Activity Timeline reloads. */
@@ -94,6 +97,13 @@ export function Rediscovery({
       ),
     );
   }
+
+  useEffect(() => {
+    if (syncVersion > 0 && candidates !== null) {
+      refreshPool();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncVersion]);
 
   useProgressEvents(
     "rediscovery.result",

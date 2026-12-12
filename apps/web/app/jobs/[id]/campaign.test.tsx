@@ -4,7 +4,7 @@ import { expect, test } from "vitest";
 
 import type { Locale } from "../../../i18n/locale";
 import { CATALOGS } from "../../../i18n/messages";
-import type { CampaignDetail } from "../campaign";
+import type { CampaignDetail, CampaignSummary } from "../campaign";
 import type { Job } from "../criteria";
 import { Campaign } from "./campaign";
 
@@ -174,6 +174,7 @@ function render(
     job?: Job;
     editable?: boolean;
     initialCampaign?: CampaignDetail | null;
+    initialHistory?: CampaignSummary[];
   } = {},
 ) {
   return renderToStaticMarkup(
@@ -182,6 +183,7 @@ function render(
         job={props.job ?? publishedJob}
         editable={props.editable ?? true}
         initialCampaign={props.initialCampaign ?? null}
+        initialHistory={props.initialHistory ?? []}
       />
     </NextIntlClientProvider>,
   );
@@ -405,4 +407,113 @@ test("renders Rediscovery and What-if proposals at Checkpoint in vi and en with 
   expect(reviewerHtml).toContain("Trần Thị Pool");
   expect(reviewerHtml).not.toContain("pool.hidden@example.com");
   expect(reviewerHtml).not.toContain("0933444555");
+});
+
+test("renders Checkpoint checkboxes, Approve, Revise, Reject controls and locks Revise at max rounds", () => {
+  const viHtml = render("vi", { initialCampaign: checkpointCampaign });
+  expect(viHtml).toContain('type="checkbox"');
+  expect(viHtml).toContain("Approve (1)");
+  expect(viHtml).toContain("Revise &amp; chạy lại");
+  expect(viHtml).toContain("Reject");
+  expect(viHtml).toContain("Lượt Revise: 0 / 3");
+
+  const enHtml = render("en", { initialCampaign: checkpointCampaign });
+  expect(enHtml).toContain("Approve (1)");
+  expect(enHtml).toContain("Revise &amp; re-run");
+  expect(enHtml).toContain("Reject");
+  expect(enHtml).toContain("Revisions: 0 / 3");
+
+  // At max 3 revisions, Revise textarea and submit button lock with localized notice.
+  const maxed: CampaignDetail = { ...checkpointCampaign, revision_count: 3 };
+  const maxedVi = render("vi", { initialCampaign: maxed });
+  expect(maxedVi).toContain("Campaign đã chạm giới hạn tối đa 3 lượt Revise.");
+  expect(maxedVi).toMatch(/disabled=""[^>]*>Revise &amp; chạy lại/);
+
+  // Reviewer sees neither checkboxes nor decision buttons.
+  const reviewerHtml = render("vi", { editable: false, initialCampaign: checkpointCampaign });
+  expect(reviewerHtml).not.toContain('type="checkbox"');
+  expect(reviewerHtml).not.toContain("Quyết định của Recruiter");
+  expect(reviewerHtml).not.toContain("Revise &amp; chạy lại");
+
+  // Archived Job hides decision controls and explains lock.
+  const archivedCheckpoint = render("vi", {
+    job: archivedJob,
+    editable: false,
+    initialCampaign: checkpointCampaign,
+  });
+  expect(archivedCheckpoint).toContain(
+    "Job đã lưu trữ nên không thể gửi quyết định tại Checkpoint.",
+  );
+  expect(archivedCheckpoint).not.toContain('type="checkbox"');
+});
+
+test("renders APPROVED / REJECTED / expired banners, proposal outcomes, and Campaign history", () => {
+  const approvedCampaign: CampaignDetail = {
+    ...checkpointCampaign,
+    status: "APPROVED",
+    decided_by: "user-1",
+    finished_at: "2026-12-01T10:05:00Z",
+    events: [
+      ...checkpointCampaign.events,
+      {
+        id: "ev-3",
+        seq: 3,
+        type: "DECISION",
+        payload: { decision: "APPROVE", shortlisted_count: 1, rediscovery_added_count: 0 },
+        created_at: "2026-12-01T10:05:00Z",
+      },
+    ],
+    proposals: checkpointCampaign.proposals.map((p) => ({ ...p, accepted: true })),
+  };
+  const historySummary: CampaignSummary = {
+    id: approvedCampaign.id,
+    job_id: approvedCampaign.job_id,
+    brief: approvedCampaign.brief,
+    target_count: approvedCampaign.target_count,
+    status: "APPROVED",
+    escalation_reason: null,
+    error_code: null,
+    reflection_count: 0,
+    revision_count: 1,
+    cost_cap_usd: 2.0,
+    total_cost_usd: 0.125,
+    created_by: "user-1",
+    decided_by: "user-1",
+    created_at: "2026-12-01T10:00:00Z",
+    checkpoint_at: "2026-12-01T10:01:00Z",
+    finished_at: "2026-12-01T10:05:00Z",
+    updated_at: "2026-12-01T10:05:00Z",
+  };
+
+  const approvedVi = render("vi", {
+    initialCampaign: approvedCampaign,
+    initialHistory: [historySummary],
+  });
+  expect(approvedVi).toContain("Campaign đã được phê duyệt.");
+  expect(approvedVi).toContain("Đã áp dụng");
+  expect(approvedVi).toContain("Đã phê duyệt (1 vào Shortlist, 0 từ Talent Pool)");
+  expect(approvedVi).toContain("Lịch sử Campaign (1)");
+  expect(approvedVi).toContain("Đang xem");
+
+  const expiredEn = render("en", {
+    initialCampaign: {
+      ...checkpointCampaign,
+      status: "REJECTED",
+      finished_at: "2026-12-16T10:01:00Z",
+      events: [
+        ...checkpointCampaign.events,
+        {
+          id: "ev-exp",
+          seq: 3,
+          type: "DECISION",
+          payload: { decision: "REJECT", reason: "CHECKPOINT_EXPIRED", expired_after_days: 14 },
+          created_at: "2026-12-16T10:01:00Z",
+        },
+      ],
+      proposals: checkpointCampaign.proposals.map((p) => ({ ...p, accepted: false })),
+    },
+  });
+  expect(expiredEn).toContain("Checkpoint expired after 14 days without a Recruiter Decision.");
+  expect(expiredEn).toContain("Expired after 14 days without a decision");
+  expect(expiredEn).toContain("Not applied");
 });
