@@ -663,6 +663,10 @@
       "campaignStarted": "{actor} started a Smart Recruitment Agent Campaign (target: {target}).",
       "campaignCheckpointReached": "{actor} paused the Campaign at Checkpoint ({count, plural, one {# proposal} other {# proposals}}).",
       "campaignEscalated": "{actor} paused the Campaign at Checkpoint (Escalation).",
+      "campaignApproved": "{actor} approved the Campaign ({shortlisted} shortlisted, {rediscovery} added from Talent Pool).",
+      "campaignRevised": "{actor} requested a Campaign revision (round {revision}).",
+      "campaignRejected": "{actor} rejected the Campaign with no ATS changes.",
+      "campaignExpired": "{actor} expired the Campaign Checkpoint after 14 days without a decision.",
       "campaignCancelled": "{actor} cancelled the Campaign.",
       "campaignFailed": "{actor} stopped the Campaign with an error ({error})."
     },
@@ -848,6 +852,51 @@
     "cancelError": {
       "conflict": "This Campaign has already finished.",
       "failed": "Could not cancel the Campaign. Please try again."
-    }
+    },
+    "selectProposal": "Select {name} to apply on Approve",
+    "selectedSummary": "Selected: {selected} / {total}",
+    "proposalAccepted": "Applied",
+    "proposalDeclined": "Not applied",
+    "decisionTitle": "Recruiter Decision",
+    "decisionArchivedNote": "This Job is archived, so Checkpoint decisions are locked.",
+    "approve": "Approve ({count})",
+    "approveNone": "Approve",
+    "approving": "Applying…",
+    "reject": "Reject",
+    "rejecting": "Rejecting…",
+    "reviseBriefLabel": "Revise Campaign Brief (optional if you edited Job criteria/weights)",
+    "reviseBriefPlaceholder": "Update instructions for the next planning turn…",
+    "revise": "Revise & re-run",
+    "revising": "Starting revision…",
+    "revisionSummary": "Revisions: {used} / {max}",
+    "maxRevisionsReached": "Maximum of {max} revisions reached for this Campaign. Approve, Reject, or start a new Campaign.",
+    "approvedBanner": "Campaign approved. Selected Shortlist moves and Talent Rediscovery additions were applied under the deciding Recruiter.",
+    "rejectedBanner": "Campaign rejected. No Applications, Candidates, or Job criteria were modified.",
+    "expiredBanner": "Checkpoint expired after 14 days without a Recruiter Decision. No recruitment data was modified.",
+    "decisionEvent": {
+      "APPROVE": "Approved ({shortlisted} shortlisted, {rediscovery} from Talent Pool)",
+      "REVISE": "Revised (round {revision})",
+      "REJECT": "Rejected — no ATS changes",
+      "EXPIRED": "Expired after {days} days without a decision"
+    },
+    "decisionError": {
+      "budgetExceeded": "Monthly AI budget has been reached, so a revision cannot start.",
+      "maxRevisions": "This Campaign has already reached the maximum number of revisions.",
+      "jobArchived": "This Job is archived, so decisions cannot be submitted.",
+      "invalidStage": "One or more selected Applications changed stage since Checkpoint or are in HIRED/REJECTED and cannot move to SHORTLISTED.",
+      "applicationNotFound": "One or more selected Applications no longer exist on this Job.",
+      "candidateNotEligible": "One or more selected Rediscovery Candidates are no longer eligible in the Talent Pool.",
+      "candidateAlreadyApplied": "One or more selected Rediscovery Candidates already have an Application for this Job.",
+      "conflict": "This Campaign is no longer awaiting a decision.",
+      "invalid": "Selected proposals or updated Brief are invalid.",
+      "unpricedModel": "AI models are not configured with prices and embedding thresholds yet.",
+      "failed": "Could not apply your decision. Please try again."
+    },
+    "historyTitle": "Campaign history ({count})",
+    "historyView": "Inspect",
+    "historyViewing": "Viewing",
+    "historyBackToLatest": "Back to latest Campaign",
+    "historyViewingBanner": "Inspecting a past Campaign (read-only).",
+    "historyRevisions": "{count, plural, one {# revision} other {# revisions}}"
   }
 }

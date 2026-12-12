@@ -177,6 +177,9 @@ def tenant(tenant_id: uuid.UUID, session: Session) -> None:
             stuck_campaigns.append((tid, str(camp.id)))
     outbox.enqueue_after_commit(session, campaigns.run_campaign, *stuck_campaigns)
 
+    # FR-A0: auto-expire Checkpoints older than 14 days as REJECTED (zero ATS mutations).
+    campaigns.expire_stale_checkpoints(session)
+
 
 def _stuck(session: Session, table: str, attempts: str, enqueued_at: str, select: str) -> Any:
     """The rows select finds, locked; those to enqueue again are counted as enqueued now."""

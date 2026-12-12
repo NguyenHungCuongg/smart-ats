@@ -29,6 +29,10 @@ export type JobActivityAction =
   | "job.rediscovery_score_retried"
   | "job.campaign_started"
   | "job.campaign_checkpoint_reached"
+  | "job.campaign_approved"
+  | "job.campaign_revised"
+  | "job.campaign_rejected"
+  | "job.campaign_expired"
   | "job.campaign_cancelled"
   | "job.campaign_failed";
 
@@ -208,6 +212,19 @@ export function formatActivity(
       const count = Number(entry.after?.proposal_count ?? 0);
       return t("job.campaignCheckpointReached", { actor, count });
     }
+    case "job.campaign_approved": {
+      const shortlisted = Number(entry.after?.shortlisted_count ?? 0);
+      const rediscovery = Number(entry.after?.rediscovery_added_count ?? 0);
+      return t("job.campaignApproved", { actor, shortlisted, rediscovery });
+    }
+    case "job.campaign_revised": {
+      const revision = Number(entry.after?.revision_count ?? 1);
+      return t("job.campaignRevised", { actor, revision });
+    }
+    case "job.campaign_rejected":
+      return t("job.campaignRejected", { actor });
+    case "job.campaign_expired":
+      return t("job.campaignExpired", { actor });
     case "job.campaign_cancelled":
       return t("job.campaignCancelled", { actor });
     case "job.campaign_failed": {

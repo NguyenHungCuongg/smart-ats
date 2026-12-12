@@ -748,6 +748,10 @@ class _InMemoryCampaignBackend:
         )
         return total, None
 
+    def apply_decision(self, state: CampaignState, decision: Mapping[str, Any]) -> bool:
+        _ = (state, decision)
+        return True
+
 
 class SmartRecruitmentAgent:
     """Experiment 3 runner wrapping the real LangGraph Smart Recruitment Agent orchestrator."""

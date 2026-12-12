@@ -206,6 +206,13 @@ def enqueued(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
     return sent
 
 
+@pytest.fixture(autouse=True)
+def resumed(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
+    sent: list[tuple[str, ...]] = []
+    monkeypatch.setattr(campaigns.resume_campaign, "delay", lambda *args: sent.append(args))
+    return sent
+
+
 @pytest.fixture
 async def client() -> AsyncIterator[AsyncClient]:
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
@@ -1579,3 +1586,648 @@ async def test_multi_round_rediscovery_then_what_if_and_combined_escalation(
     assert "Talent Rediscovery" in detail_b["escalation_reason"]
     assert "What-if" in detail_b["escalation_reason"]
     assert detail_b["proposals"] == []
+
+
+# ---------------------------------------------------------------------------
+# Issue #161 — Recruiter Decision (APPROVE / REVISE / REJECT), 14-day expiry,
+# and Campaign History
+# ---------------------------------------------------------------------------
+
+
+async def test_approve_selective_shortlist_rediscovery_confirms_criteria_under_user_actor(
+    client: AsyncClient,
+    recruiter: User,
+    objects: dict[str, bytes],
+    enqueued: list[tuple[str, ...]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """APPROVE applies only selected Shortlist + Rediscovery proposals under `USER`,
+    confirms Agent-parsed criteria, carries over Rediscovery scores, skips already-SHORTLISTED,
+    and writes zero `AGENT` ATS mutations."""
+    decider = make_user("RECRUITER", recruiter.tenant_id)
+    job_id = _make_unparsed_job(recruiter, objects)
+
+    # 3 active parsed applications: 1 already SHORTLISTED, 2 APPLIED (1 selected, 1 deselected).
+    app_keep = _add_parsed_qualified_application(
+        recruiter, objects, job_id, full_name="Chọn Shortlist", email="keep@example.com"
+    )["id"]
+    app_already = _add_parsed_qualified_application(
+        recruiter, objects, job_id, full_name="Đã Shortlist Sẵn", email="already@example.com"
+    )["id"]
+    app_drop = _add_parsed_qualified_application(
+        recruiter, objects, job_id, full_name="Bỏ Chọn Shortlist", email="drop@example.com"
+    )["id"]
+    query(
+        recruiter,
+        "UPDATE applications SET stage = 'SHORTLISTED' WHERE id = :id RETURNING id",
+        id=app_already,
+    )
+
+    # 2 Talent Pool candidates: 1 selected on Approve, 1 deselected.
+    pool_keep = _seed_talent_pool_candidate(
+        recruiter,
+        objects,
+        full_name="Pool Chọn",
+        email="pool.keep@example.com",
+        phone="0901000111",
+        skills=["Python", "PostgreSQL"],
+        vec=_unit_vec(0.01),
+    )["candidate_id"]
+    pool_drop = _seed_talent_pool_candidate(
+        recruiter,
+        objects,
+        full_name="Pool Bỏ Chọn",
+        email="pool.drop@example.com",
+        phone="0901000222",
+        skills=["Python", "PostgreSQL"],
+        vec=_unit_vec(0.02),
+    )["candidate_id"]
+
+    llm = DispatchingLlm(
+        plans=[
+            {
+                "rationale": "Parse JD and score all active applications.",
+                "steps": [
+                    {"tool": "parse_job", "reason": "Extract JD criteria"},
+                    {"tool": "run_scoring", "reason": "Score active applications"},
+                ],
+            },
+            {
+                "rationale": "Short of target 5 -> search Talent Pool.",
+                "steps": [{"tool": "rediscover_candidates", "reason": "Find matching pool CVs"}],
+            },
+        ],
+        score_payload=_high_score_payload(),
+    )
+    monkeypatch.setattr(campaigns, "llm_from_env", lambda model, **_: llm)
+    monkeypatch.setattr(
+        campaigns, "embedder_from_env", lambda model, **_: _Fixed1536Embedder(_unit_vec(0.0))
+    )
+
+    started = await client.post(
+        f"/api/jobs/{job_id}/campaigns",
+        headers=recruiter.headers,
+        json={"brief": "Tìm 5 kỹ sư Python & PostgreSQL", "target_count": 5},
+    )
+    assert started.status_code == 202
+    campaign_id = started.json()["id"]
+    campaigns.run_campaign.apply(args=enqueued.pop(0)).get()
+
+    checkpoint = (
+        await client.get(f"/api/jobs/{job_id}/campaigns/{campaign_id}", headers=recruiter.headers)
+    ).json()
+    assert checkpoint["status"] == "AWAITING_DECISION"
+    # Before decision, Job criteria is still unconfirmed.
+    assert query(recruiter, "SELECT criteria_confirmed_at FROM jobs WHERE id = :id", id=job_id) == [
+        {"criteria_confirmed_at": None}
+    ]
+
+    shortlist_by_app = {
+        p["application_id"]: p["id"] for p in checkpoint["proposals"] if p["kind"] == "SHORTLIST"
+    }
+    rediscovery_by_cand = {
+        p["candidate_id"]: p["id"] for p in checkpoint["proposals"] if p["kind"] == "REDISCOVERY"
+    }
+    assert set(shortlist_by_app) == {app_keep, app_already, app_drop}
+    assert set(rediscovery_by_cand) == {pool_keep, pool_drop}
+
+    # Subscribe to SSE before APPROVE so we verify the live broadcast.
+    async with _redis().pubsub() as pubsub:
+        await pubsub.subscribe(events.channel(decider.tenant_id, decider.id))
+        await pubsub.get_message(timeout=2)
+
+        # Select app_keep + app_already (skip safely) + pool_keep; deselect app_drop + pool_drop.
+        accepted_ids = [
+            shortlist_by_app[app_keep],
+            shortlist_by_app[app_already],
+            rediscovery_by_cand[pool_keep],
+        ]
+        decided = await client.post(
+            f"/api/jobs/{job_id}/campaigns/{campaign_id}/decision",
+            headers=decider.headers,
+            json={"decision": "APPROVE", "accepted_proposal_ids": accepted_ids},
+        )
+        assert decided.status_code == 200
+        detail = decided.json()
+        assert detail["status"] == "APPROVED"
+        assert detail["decided_by"] == str(decider.id)
+        assert detail["finished_at"] is not None
+
+        # Proposal accepted flags match selection exactly.
+        flags = {p["id"]: p["accepted"] for p in detail["proposals"]}
+        assert flags[shortlist_by_app[app_keep]] is True
+        assert flags[shortlist_by_app[app_already]] is True
+        assert flags[shortlist_by_app[app_drop]] is False
+        assert flags[rediscovery_by_cand[pool_keep]] is True
+        assert flags[rediscovery_by_cand[pool_drop]] is False
+
+        # DECISION event recorded.
+        assert detail["events"][-1]["type"] == "DECISION"
+        assert detail["events"][-1]["payload"]["decision"] == "APPROVE"
+        assert detail["events"][-1]["payload"]["shortlisted_count"] == 1
+        assert detail["events"][-1]["payload"]["already_shortlisted_count"] == 1
+        assert detail["events"][-1]["payload"]["rediscovery_added_count"] == 1
+        assert detail["events"][-1]["payload"]["criteria_confirmed"] is True
+
+        # 1. Job criteria was confirmed under decider.
+        [job_row] = query(
+            recruiter, "SELECT criteria_confirmed_at FROM jobs WHERE id = :id", id=job_id
+        )
+        assert job_row["criteria_confirmed_at"] is not None
+
+        # 2. Only app_keep moved to SHORTLISTED; app_already stayed SHORTLISTED; app_drop stayed.
+        app_rows = {
+            str(r["id"]): (r["stage"], r["source"])
+            for r in query(
+                recruiter,
+                "SELECT id, stage, source, candidate_id FROM applications WHERE job_id = :job_id",
+                job_id=job_id,
+            )
+        }
+        assert app_rows[app_keep] == ("SHORTLISTED", "UPLOAD")
+        assert app_rows[app_already] == ("SHORTLISTED", "UPLOAD")
+        assert app_rows[app_drop] == ("APPLIED", "UPLOAD")
+
+        # 3. Only pool_keep got a new SCREENING Application (source=REDISCOVERY) with carried score.
+        rd_apps = query(
+            recruiter,
+            "SELECT id, candidate_id, stage, source FROM applications"
+            " WHERE job_id = :job_id AND source = 'REDISCOVERY'",
+            job_id=job_id,
+        )
+        assert len(rd_apps) == 1
+        assert str(rd_apps[0]["candidate_id"]) == pool_keep
+        assert rd_apps[0]["stage"] == "SCREENING"
+        new_rd_app_id = str(rd_apps[0]["id"])
+
+        carried_scores = query(
+            recruiter,
+            "SELECT status, total_score FROM score_results WHERE application_id = :app_id",
+            app_id=new_rd_app_id,
+        )
+        assert len(carried_scores) == 1
+        assert carried_scores[0]["status"] == "SCORED"
+        assert float(carried_scores[0]["total_score"]) > 0
+
+        # Stage history records decider and campaign_id for both mutations (none for skipped app).
+        hist = query(
+            recruiter,
+            "SELECT application_id, from_stage, to_stage, changed_by, campaign_id"
+            " FROM application_stage_history WHERE campaign_id = :cid"
+            " ORDER BY to_stage",
+            cid=campaign_id,
+        )
+        assert len(hist) == 2
+        assert {(str(h["application_id"]), h["from_stage"], h["to_stage"]) for h in hist} == {
+            (app_keep, "APPLIED", "SHORTLISTED"),
+            (new_rd_app_id, None, "SCREENING"),
+        }
+        assert all(h["changed_by"] == decider.id for h in hist)
+
+        # Audit logs: every ATS mutation is actor_type='USER' by decider; ZERO AGENT mutations!
+        audit_rows = query(
+            recruiter,
+            "SELECT action, actor_type, actor_user_id FROM audit_logs WHERE campaign_id = :cid",
+            cid=campaign_id,
+        )
+        mutation_actions = {
+            "job.criteria_confirmed",
+            "application.stage_changed",
+            "application.created",
+            "job.campaign_approved",
+        }
+        for row in audit_rows:
+            if row["action"] in mutation_actions:
+                assert row["actor_type"] == "USER"
+                assert row["actor_user_id"] == decider.id
+        assert not any(
+            row["actor_type"] == "AGENT" and row["action"] not in audit.AGENT_ALLOWED_ACTIONS
+            for row in audit_rows
+        )
+
+        # SSE `campaign.status` delivered APPROVED.
+        msg = await pubsub.get_message(ignore_subscribe_messages=True, timeout=2.0)
+        assert msg is not None
+        payload = json.loads(msg["data"])
+        assert payload["event"] == "campaign.status"
+        assert payload["data"]["status"] == "APPROVED"
+
+
+async def test_revise_resumes_from_postgres_checkpoint_and_enforces_limit_and_budget(
+    client: AsyncClient,
+    recruiter: User,
+    objects: dict[str, bytes],
+    enqueued: list[tuple[str, ...]],
+    resumed: list[tuple[str, ...]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REVISE resumes from PostgreSQL checkpoint with updated Job criteria and Brief,
+    reaches a new Checkpoint, enforces 402 on AI Budget, and enforces 409 after 3 REVISE rounds."""
+    job_id = make_job(recruiter, objects, confirmed=True)
+    # Tight criteria: Python + PostgreSQL + Kubernetes must-have.
+    tight_criteria = {
+        "skills": [
+            {"name": "Python", "must_have": True},
+            {"name": "PostgreSQL", "must_have": True},
+            {"name": "Kubernetes", "must_have": True},
+        ],
+        "min_years_experience": 2,
+        "education": None,
+        "responsibilities": ["Build backend APIs"],
+        "salary_range": None,
+    }
+    query(
+        recruiter,
+        "UPDATE jobs SET criteria = CAST(:criteria AS jsonb) WHERE id = :id RETURNING id",
+        criteria=json.dumps(tight_criteria),
+        id=job_id,
+    )
+    run_id = _seed_completed_run(recruiter, job_id)
+    for idx in (1, 2):
+        _seed_scored_application(
+            recruiter,
+            objects,
+            job_id,
+            run_id,
+            full_name=f"Bị Chặn {idx}",
+            email=f"rev{idx}@example.com",
+            skills=["Python", "PostgreSQL"],
+            matched=["Python", "PostgreSQL"],
+            missing=["Kubernetes"],
+            technical_score=72.0,
+            technical_grade=4,
+            soft_skills_score=80.0,
+            experience_score=80.0,
+            total_score=75.6,
+            must_have_coverage=round(2 / 3, 4),
+        )
+
+    llm = DispatchingLlm(
+        plans=[
+            {
+                "rationale": "Run What-if for tight criteria.",
+                "steps": [{"tool": "simulate_criteria_change", "reason": "Find blocking skills"}],
+            },
+            {
+                "rationale": "Re-score with relaxed criteria.",
+                "steps": [{"tool": "run_scoring", "reason": "Score with new criteria"}],
+            },
+        ],
+        score_payload=_high_score_payload(),
+    )
+    _install_fakes(monkeypatch, llm)
+
+    started = await client.post(
+        f"/api/jobs/{job_id}/campaigns",
+        headers=recruiter.headers,
+        json={"brief": "Brief ban đầu quá chặt", "target_count": 2},
+    )
+    assert started.status_code == 202
+    campaign_id = started.json()["id"]
+    campaigns.run_campaign.apply(args=enqueued.pop(0)).get()
+
+    cp1 = (
+        await client.get(f"/api/jobs/{job_id}/campaigns/{campaign_id}", headers=recruiter.headers)
+    ).json()
+    assert cp1["status"] == "AWAITING_DECISION"
+    assert cp1["revision_count"] == 0
+    assert any(p["kind"] == "WHAT_IF" for p in cp1["proposals"])
+
+    # Recruiter relaxes Kubernetes to nice-to-have on the Job following What-if suggestion.
+    relaxed_criteria = {
+        **tight_criteria,
+        "skills": [
+            {"name": "Python", "must_have": True},
+            {"name": "PostgreSQL", "must_have": True},
+            {"name": "Kubernetes", "must_have": False},
+        ],
+    }
+    query(
+        recruiter,
+        "UPDATE jobs SET criteria = CAST(:criteria AS jsonb) WHERE id = :id RETURNING id",
+        criteria=json.dumps(relaxed_criteria),
+        id=job_id,
+    )
+
+    # AI Budget check: 402 when monthly budget is already exhausted.
+    set_tenant_limits(recruiter.tenant_id, budget_usd=Decimal("0.0001"))
+    budget_blocked = await client.post(
+        f"/api/jobs/{job_id}/campaigns/{campaign_id}/decision",
+        headers=recruiter.headers,
+        json={"decision": "REVISE", "brief": "Bỏ must-have Kubernetes"},
+    )
+    assert budget_blocked.status_code == 402
+    set_tenant_limits(recruiter.tenant_id, budget_usd=Decimal("500.00"))
+
+    # Submit REVISE #1 -> transitions to PLANNING and enqueues resume_campaign.
+    rev1 = await client.post(
+        f"/api/jobs/{job_id}/campaigns/{campaign_id}/decision",
+        headers=recruiter.headers,
+        json={"decision": "REVISE", "brief": "Bỏ must-have Kubernetes, ưu tiên Python"},
+    )
+    assert rev1.status_code == 200
+    assert rev1.json()["status"] == "PLANNING"
+    assert rev1.json()["revision_count"] == 1
+    assert rev1.json()["brief"] == "Bỏ must-have Kubernetes, ưu tiên Python"
+    assert len(resumed) == 1
+
+    # Execute resume_campaign worker task -> resumes PostgreSQL checkpoint via Command(resume=...).
+    campaigns.resume_campaign.apply(args=resumed.pop(0)).get()
+
+    cp2 = (
+        await client.get(f"/api/jobs/{job_id}/campaigns/{campaign_id}", headers=recruiter.headers)
+    ).json()
+    assert cp2["status"] == "AWAITING_DECISION"
+    assert cp2["revision_count"] == 1
+    assert cp2["reflection_count"] == 0
+    shortlist = [p for p in cp2["proposals"] if p["kind"] == "SHORTLIST"]
+    assert len(shortlist) == 2
+    assert all(p["shortlist"]["qualified"] is True for p in shortlist)
+    # Planner received the updated Campaign Brief.
+    assert any(
+        "Bỏ must-have Kubernetes" in user_prompt
+        for name, user_prompt in llm.calls
+        if name == "campaign_plan"
+    )
+
+    # Enforce MAX_REVISE_ROUNDS = 3 -> 409 when revision_count == 3.
+    query(
+        recruiter,
+        "UPDATE campaigns SET revision_count = :max_rev WHERE id = :id RETURNING id",
+        max_rev=campaigns.MAX_REVISE_ROUNDS,
+        id=campaign_id,
+    )
+    over_limit = await client.post(
+        f"/api/jobs/{job_id}/campaigns/{campaign_id}/decision",
+        headers=recruiter.headers,
+        json={"decision": "REVISE", "brief": "Lượt thứ 4 phải bị chặn"},
+    )
+    assert over_limit.status_code == 409
+    assert over_limit.json()["detail"]["code"] == "MAX_REVISIONS_REACHED"
+
+
+async def test_reject_and_decision_guards_make_zero_ats_mutations(
+    client: AsyncClient,
+    recruiter: User,
+    objects: dict[str, bytes],
+    enqueued: list[tuple[str, ...]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """REJECT leaves ATS tables completely untouched; invalid states return 409 / 422."""
+    job_id = make_job(recruiter, objects, confirmed=True)
+    app_id = _add_parsed_qualified_application(
+        recruiter, objects, job_id, full_name="Ứng Viên Giữ Nguyên", email="keep0@example.com"
+    )["id"]
+    llm = DispatchingLlm(
+        plans=[{"rationale": "Score app.", "steps": [{"tool": "run_scoring", "reason": "Score"}]}],
+        score_payload=_high_score_payload(),
+    )
+    _install_fakes(monkeypatch, llm)
+
+    started = await client.post(
+        f"/api/jobs/{job_id}/campaigns",
+        headers=recruiter.headers,
+        json={"brief": "Tìm 1 ứng viên", "target_count": 1},
+    )
+    campaign_id = started.json()["id"]
+
+    # Before Checkpoint (status=PLANNING): decision returns 409.
+    too_early = await client.post(
+        f"/api/jobs/{job_id}/campaigns/{campaign_id}/decision",
+        headers=recruiter.headers,
+        json={"decision": "REJECT"},
+    )
+    assert too_early.status_code == 409
+
+    campaigns.run_campaign.apply(args=enqueued.pop(0)).get()
+
+    # Invalid proposal ID on APPROVE returns 422 and leaves Campaign at AWAITING_DECISION.
+    bad_prop = await client.post(
+        f"/api/jobs/{job_id}/campaigns/{campaign_id}/decision",
+        headers=recruiter.headers,
+        json={"decision": "APPROVE", "accepted_proposal_ids": [str(uuid.uuid4())]},
+    )
+    assert bad_prop.status_code == 422
+
+    # HIRED Application on APPROVE returns 409 and rolls back cleanly.
+    query(
+        recruiter,
+        "UPDATE applications SET stage = 'HIRED' WHERE id = :id RETURNING id",
+        id=app_id,
+    )
+    hired_conflict = await client.post(
+        f"/api/jobs/{job_id}/campaigns/{campaign_id}/decision",
+        headers=recruiter.headers,
+        json={"decision": "APPROVE"},
+    )
+    assert hired_conflict.status_code == 409
+    assert hired_conflict.json()["detail"]["code"] == "INVALID_STAGE_TRANSITION"
+
+    # Application moved to INTERVIEW (version bumped) after Checkpoint returns 409 STAGE_CONFLICT.
+    query(
+        recruiter,
+        "UPDATE applications SET stage = 'INTERVIEW', version = version + 1 WHERE id = :id"
+        " RETURNING id",
+        id=app_id,
+    )
+    version_conflict = await client.post(
+        f"/api/jobs/{job_id}/campaigns/{campaign_id}/decision",
+        headers=recruiter.headers,
+        json={"decision": "APPROVE"},
+    )
+    assert version_conflict.status_code == 409
+    assert version_conflict.json()["detail"]["code"] == "STAGE_CONFLICT"
+    query(
+        recruiter,
+        "UPDATE applications SET stage = 'APPLIED', version = version - 1 WHERE id = :id"
+        " RETURNING id",
+        id=app_id,
+    )
+
+    # ARCHIVED Job blocks decision with 409.
+    query(
+        recruiter,
+        "UPDATE jobs SET status = 'ARCHIVED' WHERE id = :id RETURNING id",
+        id=job_id,
+    )
+    archived_conflict = await client.post(
+        f"/api/jobs/{job_id}/campaigns/{campaign_id}/decision",
+        headers=recruiter.headers,
+        json={"decision": "REJECT"},
+    )
+    assert archived_conflict.status_code == 409
+    query(
+        recruiter,
+        "UPDATE jobs SET status = 'PUBLISHED' WHERE id = :id RETURNING id",
+        id=job_id,
+    )
+
+    apps_before = query(
+        recruiter, "SELECT id, stage, version FROM applications WHERE job_id = :id", id=job_id
+    )
+    hist_before = query(recruiter, "SELECT id FROM application_stage_history")
+
+    # REJECT succeeds with 0 ATS mutations.
+    rejected = await client.post(
+        f"/api/jobs/{job_id}/campaigns/{campaign_id}/decision",
+        headers=recruiter.headers,
+        json={"decision": "REJECT"},
+    )
+    assert rejected.status_code == 200
+    detail = rejected.json()
+    assert detail["status"] == "REJECTED"
+    assert detail["decided_by"] == str(recruiter.id)
+    assert detail["finished_at"] is not None
+    assert all(p["accepted"] is False for p in detail["proposals"])
+    assert detail["events"][-1]["type"] == "DECISION"
+    assert detail["events"][-1]["payload"]["decision"] == "REJECT"
+
+    assert (
+        query(
+            recruiter, "SELECT id, stage, version FROM applications WHERE job_id = :id", id=job_id
+        )
+        == apps_before
+    )
+    assert query(recruiter, "SELECT id FROM application_stage_history") == hist_before
+    assert query(recruiter, "SELECT id FROM email_messages") == []
+
+    # History endpoint lists finished Campaign newest-first.
+    history_resp = await client.get(f"/api/jobs/{job_id}/campaigns", headers=recruiter.headers)
+    assert history_resp.status_code == 200
+    items = history_resp.json()
+    assert len(items) == 1
+    assert items[0]["id"] == campaign_id
+    assert items[0]["status"] == "REJECTED"
+    assert items[0]["decided_by"] == str(recruiter.id)
+
+
+@pytest.mark.cross_tenant
+async def test_beat_sweep_expires_checkpoints_older_than_14_days_under_rls(
+    client: AsyncClient,
+    recruiter: User,
+    objects: dict[str, bytes],
+    enqueued: list[tuple[str, ...]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`sweep.tenant` expires >14-day Checkpoints to REJECTED (SYSTEM) under Forced RLS
+    without touching fresh Checkpoints, other Tenants, or any ATS recruitment table."""
+    job_expired = make_job(recruiter, objects, confirmed=True)
+    job_fresh = make_job(recruiter, objects, confirmed=True)
+    _add_parsed_qualified_application(
+        recruiter, objects, job_expired, full_name="Ứng Viên Hết Hạn", email="exp@example.com"
+    )
+    _add_parsed_qualified_application(
+        recruiter, objects, job_fresh, full_name="Ứng Viên Còn Hạn", email="fresh@example.com"
+    )
+
+    other = make_user()
+    job_other = make_job(other, objects, confirmed=True)
+    _add_parsed_qualified_application(
+        other, objects, job_other, full_name="Ứng Viên Tenant Khác", email="other@example.com"
+    )
+
+    llm = DispatchingLlm(
+        plans=[{"rationale": "Score.", "steps": [{"tool": "run_scoring", "reason": "Score"}]}],
+        score_payload=_high_score_payload(),
+    )
+    _install_fakes(monkeypatch, llm)
+
+    c_exp = (
+        await client.post(
+            f"/api/jobs/{job_expired}/campaigns",
+            headers=recruiter.headers,
+            json={"brief": "Expired checkpoint", "target_count": 1},
+        )
+    ).json()["id"]
+    campaigns.run_campaign.apply(args=enqueued.pop(0)).get()
+
+    c_fresh = (
+        await client.post(
+            f"/api/jobs/{job_fresh}/campaigns",
+            headers=recruiter.headers,
+            json={"brief": "Fresh checkpoint", "target_count": 1},
+        )
+    ).json()["id"]
+    campaigns.run_campaign.apply(args=enqueued.pop(0)).get()
+
+    c_other = (
+        await client.post(
+            f"/api/jobs/{job_other}/campaigns",
+            headers=other.headers,
+            json={"brief": "Other tenant expired checkpoint", "target_count": 1},
+        )
+    ).json()["id"]
+    campaigns.run_campaign.apply(args=enqueued.pop(0)).get()
+
+    # Age c_exp (Tenant A) and c_other (Tenant B) past 14 days; keep c_fresh at 13 days.
+    query(
+        recruiter,
+        "UPDATE campaigns SET checkpoint_at = now() - interval '15 days' WHERE id = :id"
+        " RETURNING id",
+        id=c_exp,
+    )
+    query(
+        recruiter,
+        "UPDATE campaigns SET checkpoint_at = now() - interval '13 days' WHERE id = :id"
+        " RETURNING id",
+        id=c_fresh,
+    )
+    query(
+        other,
+        "UPDATE campaigns SET checkpoint_at = now() - interval '15 days' WHERE id = :id"
+        " RETURNING id",
+        id=c_other,
+    )
+
+    apps_before = query(
+        recruiter,
+        "SELECT id, stage, version FROM applications WHERE job_id = :id",
+        id=job_expired,
+    )
+
+    # Run sweep.tenant ONLY for Tenant A.
+    sweep.tenant.apply(args=(str(recruiter.tenant_id),)).get()
+
+    # Tenant A's expired Campaign is now REJECTED with SYSTEM Audit Log and DECISION event.
+    exp_detail = (
+        await client.get(f"/api/jobs/{job_expired}/campaigns/{c_exp}", headers=recruiter.headers)
+    ).json()
+    assert exp_detail["status"] == "REJECTED"
+    assert exp_detail["decided_by"] is None
+    assert exp_detail["finished_at"] is not None
+    assert all(p["accepted"] is False for p in exp_detail["proposals"])
+    assert exp_detail["events"][-1]["type"] == "DECISION"
+    assert exp_detail["events"][-1]["payload"]["reason"] == "CHECKPOINT_EXPIRED"
+
+    exp_audit = query(
+        recruiter,
+        "SELECT action, actor_type, actor_user_id, after FROM audit_logs"
+        " WHERE campaign_id = :cid AND action = 'job.campaign_expired'",
+        cid=c_exp,
+    )
+    assert len(exp_audit) == 1
+    assert exp_audit[0]["actor_type"] == "SYSTEM"
+    assert exp_audit[0]["actor_user_id"] is None
+    assert exp_audit[0]["after"]["reason"] == "CHECKPOINT_EXPIRED"
+
+    # Zero ATS mutations on expired Job.
+    assert (
+        query(
+            recruiter,
+            "SELECT id, stage, version FROM applications WHERE job_id = :id",
+            id=job_expired,
+        )
+        == apps_before
+    )
+
+    # Tenant A's 13-day Checkpoint stays AWAITING_DECISION.
+    fresh_detail = (
+        await client.get(f"/api/jobs/{job_fresh}/campaigns/{c_fresh}", headers=recruiter.headers)
+    ).json()
+    assert fresh_detail["status"] == "AWAITING_DECISION"
+
+    # Tenant B's 15-day Checkpoint is untouched because Tenant A's sweep runs under Forced RLS.
+    other_detail = (
+        await client.get(f"/api/jobs/{job_other}/campaigns/{c_other}", headers=other.headers)
+    ).json()
+    assert other_detail["status"] == "AWAITING_DECISION"

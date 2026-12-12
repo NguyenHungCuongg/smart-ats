@@ -10,19 +10,25 @@ import type { Job } from "../criteria";
 import {
   CAMPAIGN_COST_CAP_DEFAULT,
   CAMPAIGN_COST_CAP_MAX,
+  CAMPAIGN_MAX_REVISE_ROUNDS,
   CAMPAIGN_PHASES,
   CAMPAIGN_TARGET_DEFAULT,
   CAMPAIGN_TARGET_MAX,
   CAMPAIGN_TARGET_MIN,
+  type CampaignDecision,
   type CampaignDetail,
   type CampaignEvent,
   type CampaignProposal,
+  type CampaignSummary,
   campaignCancelError,
+  campaignDecisionError,
   campaignPhaseIndex,
   campaignStartError,
+  canReviseCampaign,
   isCampaignActive,
   isCampaignEventForJob,
   isCampaignRunning,
+  isExpiredCheckpoint,
   knownCampaignErrorCode,
   knownCampaignTool,
   knownEscalationCode,
@@ -30,6 +36,8 @@ import {
   knownToolStatus,
   parseCostCapUsd,
   parseTargetCount,
+  selectableProposalIds,
+  toggleProposalId,
 } from "../campaign";
 import { newestOnly } from "../scoring";
 import { InterviewQuestionsSection, ScoreBreakdown } from "./scoring";
@@ -44,30 +52,48 @@ export function Campaign({
   onActivity,
   onJobUpdated,
   initialCampaign = null,
+  initialHistory = [],
 }: {
   job: Job;
   /** True only for Company Admin / Recruiter on a non-ARCHIVED Job. */
   editable: boolean;
-  /** Called when starting, cancelling, or receiving terminal/checkpoint SSE updates. */
+  /** Called when starting, cancelling, deciding, or receiving SSE updates. */
   onActivity?: () => void;
-  /** Called when the Campaign updates Job parse/scoring state so sibling sections stay in sync. */
+  /** Called when the Campaign updates Job/Pipeline/Scoring/Rediscovery state. */
   onJobUpdated?: () => void;
   /** Initial Campaign for deterministic SSR tests; runtime loads latest from API. */
   initialCampaign?: CampaignDetail | null;
+  /** Initial Campaign history for deterministic SSR tests; runtime loads from API. */
+  initialHistory?: CampaignSummary[];
 }) {
   const t = useTranslations("campaign");
   const stageName = useTranslations("pipeline.stage");
   const locale = useLocale();
 
   const [campaign, setCampaign] = useState<CampaignDetail | null>(initialCampaign);
+  const [history, setHistory] = useState<CampaignSummary[]>(initialHistory);
+  const [selectedHistoryId, setSelectedHistoryId] = useState<string | null>(null);
   const [brief, setBrief] = useState("");
   const [targetInput, setTargetInput] = useState(String(CAMPAIGN_TARGET_DEFAULT));
   const [costCapInput, setCostCapInput] = useState(String(CAMPAIGN_COST_CAP_DEFAULT));
   const [starting, setStarting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
+  const [deciding, setDeciding] = useState<CampaignDecision | null>(null);
   const [startError, setStartError] = useState<number | null>(null);
   const [cancelError, setCancelError] = useState<number | null>(null);
+  const [decisionError, setDecisionError] = useState<{
+    status: number;
+    code: string | null;
+  } | null>(null);
+  const [reviseBrief, setReviseBrief] = useState(initialCampaign?.brief ?? "");
+  const [selectedProposalIds, setSelectedProposalIds] = useState<Set<string>>(
+    () => new Set(initialCampaign ? selectableProposalIds(initialCampaign.proposals) : []),
+  );
+  const [selectionKey, setSelectionKey] = useState<string>(
+    initialCampaign ? `${initialCampaign.id}:${initialCampaign.checkpoint_at ?? ""}` : "",
+  );
   const [version, setVersion] = useState(0);
+  const [historyVersion, setHistoryVersion] = useState(0);
 
   const [applyLoaded] = useState(() =>
     newestOnly<CampaignDetail | null>((loaded) => {
@@ -75,34 +101,79 @@ export function Campaign({
     }),
   );
 
+  const [applyHistory] = useState(() =>
+    newestOnly<CampaignSummary[] | null>((loaded) => {
+      if (loaded !== null) setHistory(loaded);
+    }),
+  );
+
   useEffect(() => {
+    const endpoint = selectedHistoryId
+      ? `/api/jobs/${job.id}/campaigns/${selectedHistoryId}`
+      : `/api/jobs/${job.id}/campaigns/latest`;
     void applyLoaded(
-      apiFetch(`/api/jobs/${job.id}/campaigns/latest`).then((r) =>
-        r.ok ? (r.json() as Promise<CampaignDetail>) : null,
+      apiFetch(endpoint).then((r) => (r.ok ? (r.json() as Promise<CampaignDetail>) : null)),
+    );
+  }, [job.id, selectedHistoryId, version, applyLoaded]);
+
+  useEffect(() => {
+    void applyHistory(
+      apiFetch(`/api/jobs/${job.id}/campaigns`).then((r) =>
+        r.ok ? (r.json() as Promise<CampaignSummary[]>) : null,
       ),
     );
-  }, [job.id, version, applyLoaded]);
+  }, [job.id, historyVersion, applyHistory]);
+
+  // Reset Checkpoint proposal selection and Revise Brief whenever a new Checkpoint arrives.
+  const nextSelectionKey = campaign ? `${campaign.id}:${campaign.checkpoint_at ?? ""}` : "";
+  if (nextSelectionKey !== selectionKey) {
+    setSelectionKey(nextSelectionKey);
+    setSelectedProposalIds(new Set(campaign ? selectableProposalIds(campaign.proposals) : []));
+    setReviseBrief(campaign?.brief ?? "");
+    setDecisionError(null);
+  }
 
   useProgressEvents(
     "campaign.status",
     (data) => {
       if (!isCampaignEventForJob(data, job.id)) return;
       setVersion((v) => v + 1);
+      setHistoryVersion((v) => v + 1);
       onActivity?.();
       const status = (data as { status?: string }).status;
-      if (status === "AWAITING_DECISION" || status === "FAILED" || status === "CANCELLED") {
+      if (
+        status === "AWAITING_DECISION" ||
+        status === "APPROVED" ||
+        status === "REJECTED" ||
+        status === "FAILED" ||
+        status === "CANCELLED"
+      ) {
         onJobUpdated?.();
       }
     },
-    () => setVersion((v) => v + 1),
+    () => {
+      setVersion((v) => v + 1);
+      setHistoryVersion((v) => v + 1);
+    },
   );
 
+  const viewingHistory = selectedHistoryId !== null;
   const active = campaign !== null && isCampaignActive(campaign.status);
   const running = campaign !== null && isCampaignRunning(campaign.status);
   const phaseIdx = campaign ? campaignPhaseIndex(campaign.status) : -1;
   const shortlistProposals = (campaign?.proposals ?? []).filter((p) => p.kind === "SHORTLIST");
   const rediscoveryProposals = (campaign?.proposals ?? []).filter((p) => p.kind === "REDISCOVERY");
   const whatIfProposals = (campaign?.proposals ?? []).filter((p) => p.kind === "WHAT_IF");
+  const selectableTotal = shortlistProposals.length + rediscoveryProposals.length;
+  const canDecide =
+    editable && !viewingHistory && campaign !== null && campaign.status === "AWAITING_DECISION";
+  const reviseAllowed = campaign !== null && canReviseCampaign(campaign);
+  const finishedHistory = history.filter((item) => !isCampaignActive(item.status));
+  const showProposals =
+    campaign !== null &&
+    (campaign.status === "AWAITING_DECISION" ||
+      ((campaign.status === "APPROVED" || campaign.status === "REJECTED") &&
+        campaign.proposals.length > 0));
 
   async function onStart(event: FormEvent) {
     event.preventDefault();
@@ -127,7 +198,9 @@ export function Campaign({
       return;
     }
     setBrief("");
+    setSelectedHistoryId(null);
     setVersion((v) => v + 1);
+    setHistoryVersion((v) => v + 1);
     onActivity?.();
   }
 
@@ -146,7 +219,52 @@ export function Campaign({
       return;
     }
     setCampaign((await response.json()) as CampaignDetail);
+    setHistoryVersion((v) => v + 1);
     onActivity?.();
+  }
+
+  async function submitDecision(decision: CampaignDecision) {
+    if (!canDecide || !campaign || deciding !== null) return;
+    if (decision === "REVISE" && !reviseAllowed) return;
+    setDeciding(decision);
+    setDecisionError(null);
+    const body: Record<string, unknown> = { decision };
+    if (decision === "APPROVE") {
+      body.accepted_proposal_ids = Array.from(selectedProposalIds);
+    } else if (decision === "REVISE" && reviseBrief.trim()) {
+      body.brief = reviseBrief.trim();
+    }
+    const response = await apiFetch(`/api/jobs/${job.id}/campaigns/${campaign.id}/decision`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    setDeciding(null);
+    if (response.status === 401) return window.location.replace("/login");
+    if (!response.ok) {
+      let code: string | null = null;
+      try {
+        const errBody = (await response.json()) as { detail?: { code?: unknown } };
+        if (typeof errBody?.detail?.code === "string") code = errBody.detail.code;
+      } catch {
+        code = null;
+      }
+      setDecisionError({ status: response.status, code });
+      if (response.status === 409) setVersion((v) => v + 1);
+      return;
+    }
+    const updated = (await response.json()) as CampaignDetail;
+    setCampaign(updated);
+    setHistoryVersion((v) => v + 1);
+    onActivity?.();
+    if (decision === "APPROVE") {
+      onJobUpdated?.();
+    }
+  }
+
+  function onReviseSubmit(event: FormEvent) {
+    event.preventDefault();
+    void submitDecision("REVISE");
   }
 
   function formatUsd(value: number): string {
@@ -197,6 +315,25 @@ export function Campaign({
     if (ev.type === "CHECKPOINT") {
       const escalationText = formatEscalation(ev.payload);
       return escalationText ?? t("checkpointTitle");
+    }
+    if (ev.type === "DECISION") {
+      if (ev.payload.reason === "CHECKPOINT_EXPIRED") {
+        return t("decisionEvent.EXPIRED", { days: Number(ev.payload.expired_after_days ?? 14) });
+      }
+      const kind = ev.payload.decision;
+      if (kind === "APPROVE") {
+        return t("decisionEvent.APPROVE", {
+          shortlisted: Number(ev.payload.shortlisted_count ?? 0),
+          rediscovery: Number(ev.payload.rediscovery_added_count ?? 0),
+        });
+      }
+      if (kind === "REVISE") {
+        return t("decisionEvent.REVISE", { revision: Number(ev.payload.revision_count ?? 1) });
+      }
+      if (kind === "REJECT") {
+        return t("decisionEvent.REJECT");
+      }
+      return "";
     }
     if (ev.type === "ERROR") {
       const code = typeof ev.payload.error_code === "string" ? ev.payload.error_code : null;
@@ -257,7 +394,7 @@ export function Campaign({
       )}
 
       {/* Create Campaign form: visible only to Recruiter / Company Admin when Job is editable and no active Campaign exists. */}
-      {editable && !active && (
+      {editable && !active && !viewingHistory && (
         <form
           onSubmit={onStart}
           className="flex flex-col gap-3 rounded-xl border border-hairline-cloud bg-surface-canvas-light p-5"
@@ -318,6 +455,19 @@ export function Campaign({
 
       {campaign && (
         <div className="flex flex-col gap-4 rounded-xl border border-hairline-cloud p-5">
+          {viewingHistory && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-hairline-cloud bg-surface-canvas-light p-3 text-sm text-ink-deep">
+              <span>{t("historyViewingBanner")}</span>
+              <button
+                type="button"
+                onClick={() => setSelectedHistoryId(null)}
+                className="button-outline"
+              >
+                {t("historyBackToLatest")}
+              </button>
+            </div>
+          )}
+
           {/* Live phase progress stepper + Cancel button */}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <ol
@@ -345,7 +495,7 @@ export function Campaign({
               })}
             </ol>
 
-            {editable && active && (
+            {editable && active && !viewingHistory && (
               <button
                 type="button"
                 disabled={cancelling}
@@ -371,6 +521,18 @@ export function Campaign({
             </p>
           )}
 
+          {campaign.status === "APPROVED" && (
+            <p role="status" className="rounded-lg border border-hairline-cloud p-3 text-sm">
+              {t("approvedBanner")}
+            </p>
+          )}
+
+          {campaign.status === "REJECTED" && (
+            <p role="status" className="rounded-lg border border-hairline-cloud p-3 text-sm">
+              {isExpiredCheckpoint(campaign) ? t("expiredBanner") : t("rejectedBanner")}
+            </p>
+          )}
+
           {campaign.status === "CANCELLED" && (
             <p role="status" className="rounded-lg border border-hairline-cloud p-3 text-sm">
               {t("cancelledBanner")}
@@ -390,13 +552,34 @@ export function Campaign({
             </p>
           )}
 
-          {/* Checkpoint view: light transactional surface matching Job page canvas (DESIGN.md) */}
-          {campaign.status === "AWAITING_DECISION" && (
+          {/* Checkpoint & Decided Proposals view: light transactional surface matching Job page canvas (DESIGN.md) */}
+          {showProposals && (
             <div className="flex flex-col gap-4 rounded-xl border border-hairline-cloud bg-surface-canvas-light p-5 text-ink-deep">
-              <div className="flex flex-col gap-1">
-                <h3 className="heading-display text-xl font-semibold">{t("checkpointTitle")}</h3>
-                <p className="text-sm">{t("checkpointNote")}</p>
-              </div>
+              {campaign.status === "AWAITING_DECISION" && (
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="flex flex-col gap-1">
+                    <h3 className="heading-display text-xl font-semibold">
+                      {t("checkpointTitle")}
+                    </h3>
+                    <p className="text-sm">{t("checkpointNote")}</p>
+                  </div>
+                  <span className="font-mono text-xs text-ink-deep">
+                    {t("revisionSummary", {
+                      used: campaign.revision_count,
+                      max: CAMPAIGN_MAX_REVISE_ROUNDS,
+                    })}
+                  </span>
+                </div>
+              )}
+
+              {job.status === "ARCHIVED" && campaign.status === "AWAITING_DECISION" && (
+                <p
+                  role="status"
+                  className="rounded-lg border border-hairline-cloud p-3 text-sm font-medium"
+                >
+                  {t("decisionArchivedNote")}
+                </p>
+              )}
 
               {escalationMessage && (
                 <div
@@ -411,9 +594,19 @@ export function Campaign({
               )}
 
               <div className="flex flex-col gap-3">
-                <h4 className="text-sm font-semibold tracking-[0.2px] uppercase">
-                  {t("shortlistTitle", { count: shortlistProposals.length })}
-                </h4>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="text-sm font-semibold tracking-[0.2px] uppercase">
+                    {t("shortlistTitle", { count: shortlistProposals.length })}
+                  </h4>
+                  {canDecide && selectableTotal > 0 && (
+                    <span className="font-mono text-xs">
+                      {t("selectedSummary", {
+                        selected: selectedProposalIds.size,
+                        total: selectableTotal,
+                      })}
+                    </span>
+                  )}
+                </div>
                 {shortlistProposals.length === 0 ? (
                   <p className="text-sm">{t("shortlistEmpty")}</p>
                 ) : (
@@ -423,6 +616,11 @@ export function Campaign({
                         key={proposal.id}
                         proposal={proposal}
                         locale={locale}
+                        selectable={canDecide}
+                        checked={selectedProposalIds.has(proposal.id)}
+                        onToggle={() =>
+                          setSelectedProposalIds((prev) => toggleProposalId(prev, proposal.id))
+                        }
                         stageLabel={(stage) => {
                           try {
                             return stageName(stage as Parameters<typeof stageName>[0]);
@@ -450,6 +648,11 @@ export function Campaign({
                         key={proposal.id}
                         proposal={proposal}
                         locale={locale}
+                        selectable={canDecide}
+                        checked={selectedProposalIds.has(proposal.id)}
+                        onToggle={() =>
+                          setSelectedProposalIds((prev) => toggleProposalId(prev, proposal.id))
+                        }
                       />
                     ))}
                   </ol>
@@ -469,6 +672,88 @@ export function Campaign({
                       <WhatIfProposalCard key={proposal.id} proposal={proposal} locale={locale} />
                     ))}
                   </ul>
+                </div>
+              )}
+
+              {/* Recruiter Decision controls: hidden for Reviewer and locked on ARCHIVED Jobs */}
+              {canDecide && (
+                <div className="flex flex-col gap-4 border-t border-hairline-cloud pt-4">
+                  <h4 className="text-sm font-semibold tracking-[0.2px] uppercase">
+                    {t("decisionTitle")}
+                  </h4>
+
+                  {decisionError !== null && (
+                    <p role="alert" className="text-sm font-medium">
+                      {t(
+                        `decisionError.${campaignDecisionError(decisionError.status, decisionError.code)}`,
+                      )}
+                    </p>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      disabled={deciding !== null}
+                      onClick={() => void submitDecision("APPROVE")}
+                      className="button-outline"
+                    >
+                      {deciding === "APPROVE"
+                        ? t("approving")
+                        : selectableTotal > 0
+                          ? t("approve", { count: selectedProposalIds.size })
+                          : t("approveNone")}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deciding !== null}
+                      onClick={() => void submitDecision("REJECT")}
+                      className="button-outline"
+                    >
+                      {deciding === "REJECT" ? t("rejecting") : t("reject")}
+                    </button>
+                  </div>
+
+                  <form
+                    onSubmit={onReviseSubmit}
+                    className="flex flex-col gap-3 rounded-lg border border-hairline-cloud p-4"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label
+                        htmlFor={`revise-brief-${campaign.id}`}
+                        className="text-sm font-medium"
+                      >
+                        {t("reviseBriefLabel")}
+                      </label>
+                      <span className="font-mono text-xs">
+                        {t("revisionSummary", {
+                          used: campaign.revision_count,
+                          max: CAMPAIGN_MAX_REVISE_ROUNDS,
+                        })}
+                      </span>
+                    </div>
+                    <textarea
+                      id={`revise-brief-${campaign.id}`}
+                      rows={3}
+                      maxLength={4000}
+                      disabled={!reviseAllowed || deciding !== null}
+                      value={reviseBrief}
+                      onChange={(e) => setReviseBrief(e.target.value)}
+                      placeholder={t("reviseBriefPlaceholder")}
+                      className="text-input"
+                    />
+                    {!reviseAllowed && (
+                      <p role="status" className="text-sm font-medium">
+                        {t("maxRevisionsReached", { max: CAMPAIGN_MAX_REVISE_ROUNDS })}
+                      </p>
+                    )}
+                    <button
+                      type="submit"
+                      disabled={!reviseAllowed || deciding !== null}
+                      className="button-outline self-start"
+                    >
+                      {deciding === "REVISE" ? t("revising") : t("revise")}
+                    </button>
+                  </form>
                 </div>
               )}
             </div>
@@ -501,23 +786,133 @@ export function Campaign({
           </div>
         </div>
       )}
+
+      {/* Finished Campaigns history list */}
+      {finishedHistory.length > 0 && (
+        <div className="flex flex-col gap-3 rounded-xl border border-hairline-cloud p-5">
+          <h3 className="text-sm font-semibold tracking-[0.2px] uppercase">
+            {t("historyTitle", { count: finishedHistory.length })}
+          </h3>
+          <ol className="flex flex-col gap-2">
+            {finishedHistory.map((item) => {
+              const isCurrent = campaign?.id === item.id;
+              return (
+                <li
+                  key={item.id}
+                  className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline-cloud pb-2 text-sm last:border-b-0 last:pb-0"
+                >
+                  <div className="flex min-w-0 flex-1 flex-col gap-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge>{t(`status.${item.status}`)}</Badge>
+                      <span className="font-mono text-xs">
+                        {t("targetSummary", { count: item.target_count })}
+                      </span>
+                      <span className="font-mono text-xs">
+                        {t("historyRevisions", { count: item.revision_count })}
+                      </span>
+                      <span className="font-mono text-xs">
+                        {t("costSummary", {
+                          spent: formatUsd(item.total_cost_usd),
+                          cap: formatUsd(item.cost_cap_usd),
+                        })}
+                      </span>
+                      <time
+                        dateTime={item.finished_at ?? item.updated_at}
+                        className="font-mono text-xs"
+                      >
+                        {new Date(item.finished_at ?? item.updated_at).toLocaleString(locale)}
+                      </time>
+                    </div>
+                    <p className="truncate text-sm">{item.brief}</p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isCurrent}
+                    onClick={() => setSelectedHistoryId(item.id)}
+                    className="button-outline"
+                  >
+                    {isCurrent ? t("historyViewing") : t("historyView")}
+                  </button>
+                </li>
+              );
+            })}
+          </ol>
+        </div>
+      )}
     </section>
+  );
+}
+
+function ProposalHeaderLeft({
+  displayName,
+  rank,
+  qualified,
+  accepted,
+  selectable,
+  checked,
+  onToggle,
+  stageBadge,
+}: {
+  displayName: string;
+  rank: number;
+  qualified: boolean;
+  accepted: boolean | null;
+  selectable: boolean;
+  checked: boolean;
+  onToggle: () => void;
+  stageBadge?: string;
+}) {
+  const t = useTranslations("campaign");
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      {selectable && (
+        <input
+          type="checkbox"
+          aria-label={t("selectProposal", { name: displayName })}
+          checked={checked}
+          onChange={onToggle}
+        />
+      )}
+      <span className="font-mono text-sm font-bold">#{rank}</span>
+      <span className="font-semibold">{displayName}</span>
+      {stageBadge && <Badge>{stageBadge}</Badge>}
+      {qualified ? (
+        <Badge>{t("qualifiedBadge")}</Badge>
+      ) : (
+        <span className="rounded-xs border border-hairline-cloud px-2 py-0.5 text-[10px]/[1.8] font-semibold tracking-[0.25px] text-accent-violet-mid uppercase">
+          {t("notQualifiedBadge")}
+        </span>
+      )}
+      {accepted === true && <Badge>{t("proposalAccepted")}</Badge>}
+      {accepted === false && (
+        <span className="rounded-xs border border-hairline-cloud px-2 py-0.5 text-[10px]/[1.8] font-semibold tracking-[0.25px] text-accent-violet-mid uppercase">
+          {t("proposalDeclined")}
+        </span>
+      )}
+    </div>
   );
 }
 
 function ProposalCard({
   proposal,
   locale,
+  selectable,
+  checked,
+  onToggle,
   stageLabel,
 }: {
   proposal: CampaignProposal;
   locale: string;
+  selectable: boolean;
+  checked: boolean;
+  onToggle: () => void;
   stageLabel: (stage: string) => string;
 }) {
   const t = useTranslations("campaign");
   const s = proposal.shortlist;
   if (!s) return null;
 
+  const displayName = s.full_name ?? t("unnamed");
   const fmt = (value: number | null) =>
     value === null ? "—" : value.toLocaleString(locale, { maximumFractionDigits: 2 });
   const coveragePct =
@@ -528,18 +923,16 @@ function ProposalCard({
   return (
     <li className="flex flex-col gap-3 rounded-xl border border-hairline-cloud bg-surface-canvas-light p-4 text-ink-deep">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="font-mono text-sm font-bold">#{s.rank}</span>
-          <span className="font-semibold">{s.full_name ?? t("unnamed")}</span>
-          <Badge>{stageLabel(s.stage)}</Badge>
-          {s.qualified ? (
-            <Badge>{t("qualifiedBadge")}</Badge>
-          ) : (
-            <span className="rounded-xs border border-hairline-cloud px-2 py-0.5 text-[10px]/[1.8] font-semibold tracking-[0.25px] text-accent-violet-mid uppercase">
-              {t("notQualifiedBadge")}
-            </span>
-          )}
-        </div>
+        <ProposalHeaderLeft
+          displayName={displayName}
+          rank={s.rank}
+          qualified={s.qualified}
+          accepted={proposal.accepted}
+          selectable={selectable}
+          checked={checked}
+          onToggle={onToggle}
+          stageBadge={stageLabel(s.stage)}
+        />
         {s.anomalies.length > 0 && (
           <span className="rounded-xs border border-accent-pink px-2 py-0.5 text-[10px]/[1.8] font-semibold tracking-[0.25px] text-ink-deep uppercase">
             {t("anomaliesWarning", { count: s.anomalies.length })}
@@ -616,14 +1009,21 @@ function ProposalCard({
 function RediscoveryProposalCard({
   proposal,
   locale,
+  selectable,
+  checked,
+  onToggle,
 }: {
   proposal: CampaignProposal;
   locale: string;
+  selectable: boolean;
+  checked: boolean;
+  onToggle: () => void;
 }) {
   const t = useTranslations("campaign");
   const r = proposal.rediscovery;
   if (!r) return null;
 
+  const displayName = r.full_name ?? t("unnamed");
   const fmt = (value: number | null) =>
     value === null ? "—" : value.toLocaleString(locale, { maximumFractionDigits: 2 });
   const similarityPct = `${Math.round(r.similarity * 100).toLocaleString(locale)}%`;
@@ -635,17 +1035,15 @@ function RediscoveryProposalCard({
   return (
     <li className="flex flex-col gap-3 rounded-xl border border-hairline-cloud bg-surface-canvas-light p-4 text-ink-deep">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="font-mono text-sm font-bold">#{r.rank}</span>
-          <span className="font-semibold">{r.full_name ?? t("unnamed")}</span>
-          {r.qualified ? (
-            <Badge>{t("qualifiedBadge")}</Badge>
-          ) : (
-            <span className="rounded-xs border border-hairline-cloud px-2 py-0.5 text-[10px]/[1.8] font-semibold tracking-[0.25px] text-accent-violet-mid uppercase">
-              {t("notQualifiedBadge")}
-            </span>
-          )}
-        </div>
+        <ProposalHeaderLeft
+          displayName={displayName}
+          rank={r.rank}
+          qualified={r.qualified}
+          accepted={proposal.accepted}
+          selectable={selectable}
+          checked={checked}
+          onToggle={onToggle}
+        />
         {r.anomalies.length > 0 && (
           <span className="rounded-xs border border-accent-pink px-2 py-0.5 text-[10px]/[1.8] font-semibold tracking-[0.25px] text-ink-deep uppercase">
             {t("anomaliesWarning", { count: r.anomalies.length })}

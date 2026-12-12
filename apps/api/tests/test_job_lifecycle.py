@@ -278,6 +278,11 @@ WRITES: dict[str, tuple[str, str, dict[str, Any]]] = {
         f"/campaigns/{uuid.uuid4()}/cancel",
         {},
     ),
+    "decide campaign": (
+        "POST",
+        f"/campaigns/{uuid.uuid4()}/decision",
+        {"json": {"decision": "APPROVE"}},
+    ),
 }
 
 

@@ -20,14 +20,16 @@ from langgraph.types import interrupt
 from smart_ats_scoring.scoring import Weights
 from smart_ats_scoring.whatif import WhatIfSuggestion
 
-# FR-A0: at most 2 REFLECT replan loops per turn.
+# FR-A0: at most 2 REFLECT replan loops per turn and 3 REVISE turns per Campaign.
 MAX_REFLECT_ROUNDS = 2
+MAX_REVISE_ROUNDS = 3
 # Minimum cosine similarity for a Talent Pool candidate to look promising during pre-check.
 REDISCOVERY_MIN_SIMILARITY = 0.50
 # Cap What-if Suggestions persisted at Checkpoint so the UI stays scannable.
 MAX_WHAT_IF_PROPOSALS = 5
 
 CampaignPhase = Literal["PLANNING", "EXECUTING", "REFLECTING"]
+CampaignDecisionType = Literal["APPROVE", "REVISE", "REJECT"]
 CampaignEventType = Literal[
     "PLAN",
     "TOOL_CALL",
@@ -202,6 +204,8 @@ class CampaignState(TypedDict):
     escalation_reason: str | None
     stop_status: str | None
     error_code: str | None
+    checkpoint_proposal_count: int
+    resume_action: str | None
 
 
 def initial_campaign_state(
@@ -243,6 +247,8 @@ def initial_campaign_state(
         "escalation_reason": None,
         "stop_status": None,
         "error_code": None,
+        "checkpoint_proposal_count": 0,
+        "resume_action": None,
     }
 
 
@@ -311,6 +317,8 @@ class CampaignBackend(Protocol):
         escalation_code: str | None,
         escalation_reason: str | None,
     ) -> tuple[int, str | None]: ...
+
+    def apply_decision(self, state: CampaignState, decision: Mapping[str, Any]) -> bool: ...
 
 
 def _has_promising_pool(context: Mapping[str, Any]) -> bool:
@@ -1013,14 +1021,61 @@ def build_campaign_graph(backend: CampaignBackend) -> StateGraph[CampaignState]:
         )
         if stop_status is not None:
             return {"stop_status": stop_status}
-        interrupt(
+        return {"checkpoint_proposal_count": proposal_count, "resume_action": None}
+
+    def await_decision_node(state: CampaignState) -> dict[str, Any]:
+        """Pause durably at Checkpoint via `interrupt()` with zero pre-interrupt side effects."""
+        raw_decision = interrupt(
             {
                 "campaign_id": state["campaign_id"],
-                "proposal_count": proposal_count,
+                "proposal_count": int(state.get("checkpoint_proposal_count") or 0),
                 "escalation_reason": state.get("escalation_reason"),
             }
         )
-        return {}
+        decision_map = dict(raw_decision) if isinstance(raw_decision, Mapping) else {}
+        action = str(decision_map.get("decision", "")).upper()
+
+        if action == "REVISE":
+            raw_brief = decision_map.get("brief")
+            next_brief = (
+                raw_brief.strip()
+                if isinstance(raw_brief, str) and raw_brief.strip()
+                else state["brief"]
+            )
+            next_revision = int(decision_map.get("revision_count", state["revision_count"] + 1))
+            return {
+                "brief": next_brief,
+                "revision_count": next_revision,
+                "reflection_count": 0,
+                "plan": [],
+                "executed": [],
+                "scoring_run_id": None,
+                "qualified_count": 0,
+                "draft_shortlist_application_ids": [],
+                "rediscovery_done": False,
+                "rediscovery_candidate_ids": [],
+                "rediscovery_candidates": [],
+                "rediscovery_qualified_count": 0,
+                "what_if_done": False,
+                "what_if_suggestions": [],
+                "reflection_guidance": None,
+                "replan": False,
+                "escalation_code": None,
+                "escalation_reason": None,
+                "stop_status": None,
+                "error_code": None,
+                "checkpoint_proposal_count": 0,
+                "resume_action": "REVISE",
+            }
+        if action in ("APPROVE", "REJECT"):
+            applied = backend.apply_decision(state, decision_map)
+            if not applied:
+                return {"resume_action": "RETRY"}
+            return {
+                "stop_status": "APPROVED" if action == "APPROVE" else "REJECTED",
+                "resume_action": action,
+            }
+        raise ValueError(f"Unsupported Campaign decision: {action!r}")
 
     def route_after_plan(state: CampaignState) -> str:
         if state.get("stop_status"):
@@ -1039,11 +1094,25 @@ def build_campaign_graph(backend: CampaignBackend) -> StateGraph[CampaignState]:
             return "plan"
         return "checkpoint"
 
+    def route_after_checkpoint(state: CampaignState) -> str:
+        if state.get("stop_status"):
+            return END
+        return "await_decision"
+
+    def route_after_decision(state: CampaignState) -> str:
+        action = state.get("resume_action")
+        if action == "REVISE":
+            return "plan"
+        if action == "RETRY":
+            return "await_decision"
+        return END
+
     builder: StateGraph[CampaignState] = StateGraph(CampaignState)
     builder.add_node("plan", plan_node)
     builder.add_node("act", act_node)
     builder.add_node("reflect", reflect_node)
     builder.add_node("checkpoint", checkpoint_node)
+    builder.add_node("await_decision", await_decision_node)
     builder.add_edge(START, "plan")
     builder.add_conditional_edges("plan", route_after_plan, {"act": "act", END: END})
     builder.add_conditional_edges("act", route_after_act, {"reflect": "reflect", END: END})
@@ -1052,5 +1121,14 @@ def build_campaign_graph(backend: CampaignBackend) -> StateGraph[CampaignState]:
         route_after_reflect,
         {"plan": "plan", "checkpoint": "checkpoint", END: END},
     )
-    builder.add_edge("checkpoint", END)
+    builder.add_conditional_edges(
+        "checkpoint",
+        route_after_checkpoint,
+        {"await_decision": "await_decision", END: END},
+    )
+    builder.add_conditional_edges(
+        "await_decision",
+        route_after_decision,
+        {"plan": "plan", "await_decision": "await_decision", END: END},
+    )
     return builder

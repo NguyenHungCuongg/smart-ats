@@ -7,27 +7,30 @@ Production FastAPI + Celery adapter over the shared LangGraph `StateGraph` in
 - Hard code-level capability check: before a Recruiter Decision, Agent tools ONLY read or create
   derived data (parsed JD without confirming, parsed CV documents, AGENT Scoring Runs, Talent
   Rediscovery scores in `rediscovery_scores`, deterministic What-if Suggestions, draft shortlist
-  proposals, STAR interview questions). This module never imports Stage mutation, Application
-  creation, email sending, or Job criteria confirmation helpers.
+  proposals, STAR interview questions). ATS recruitment mutations (criteria confirmation, Stage
+  changes to `SHORTLISTED`, Application creation from Rediscovery) execute ONLY after an explicit
+  Recruiter `APPROVE` Decision, in one transaction under `actor_type = 'USER'`.
 - Guardrails on every step: cancellation, per-campaign `cost_cap_usd`, Tenant monthly AI Budget,
   per-turn machine time budget (NFR-PERF-05), and beat stuck-row sweep (SAD §6).
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import time
 import uuid
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal
 
 from celery.exceptions import TaskPredicate
 from fastapi import APIRouter, HTTPException, status
 from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.types import Command
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -36,12 +39,13 @@ from sqlalchemy.orm import Session
 
 from app import ai, audit, events, outbox, rediscovery, scoring_runs, storage, usage
 from app.db import tenant_session
-from app.jobs import MANAGERS, Criteria, JobReader, LockedJob
+from app.jobs import MANAGERS, Criteria, JobReader, JobWriter, LockedJob
 from app.worker import tenant_task
 from smart_ats_scoring import parsing
 from smart_ats_scoring.campaign_agent import (
     EXECUTABLE_ACT_TOOLS,
     REDISCOVERY_MIN_SIMILARITY,
+    CampaignDecisionType,
     CampaignEventType,
     CampaignPhase,
     CampaignState,
@@ -54,6 +58,9 @@ from smart_ats_scoring.campaign_agent import (
 )
 from smart_ats_scoring.campaign_agent import (
     MAX_REFLECT_ROUNDS as MAX_REFLECT_ROUNDS,
+)
+from smart_ats_scoring.campaign_agent import (
+    MAX_REVISE_ROUNDS as MAX_REVISE_ROUNDS,
 )
 from smart_ats_scoring.embedding import (
     embed_text,
@@ -85,6 +92,9 @@ DEFAULT_COST_CAP_USD = Decimal("2.00")
 MAX_COST_CAP_USD = Decimal("1000.00")
 # NFR-PERF-05: <= 15 minutes of machine time per turn (excluding Checkpoint wait time).
 MAX_TURN_SECONDS = 15 * 60.0
+# FR-A0: Checkpoints without a Recruiter Decision expire automatically after 14 days.
+CHECKPOINT_TTL = timedelta(days=14)
+MAX_CAMPAIGN_HISTORY = 50
 
 _EXECUTABLE_ACT_TOOLS = EXECUTABLE_ACT_TOOLS
 
@@ -133,6 +143,40 @@ class CreateCampaignRequest(BaseModel):
 class CampaignCreated(BaseModel):
     id: uuid.UUID
     status: CampaignStatus
+
+
+class CampaignDecisionRequest(BaseModel):
+    decision: CampaignDecisionType
+    accepted_proposal_ids: list[uuid.UUID] | None = None
+    brief: str | None = Field(default=None, max_length=4000)
+
+    @field_validator("brief")
+    @classmethod
+    def _clean_brief(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Campaign Brief must not be empty")
+        return cleaned
+
+    @field_validator("accepted_proposal_ids")
+    @classmethod
+    def _unique_proposal_ids(cls, value: list[uuid.UUID] | None) -> list[uuid.UUID] | None:
+        if value is None:
+            return None
+        if len(set(value)) != len(value):
+            raise ValueError("Duplicate proposal IDs are not allowed")
+        return value
+
+
+class _DecisionError(Exception):
+    """Domain validation/conflict error raised inside a decision transaction."""
+
+    def __init__(self, status_code: int, detail: Any) -> None:
+        super().__init__(str(detail))
+        self.status_code = status_code
+        self.detail = detail
 
 
 class CampaignEventOut(BaseModel):
@@ -472,6 +516,7 @@ def _load_matching_scored_applications(
     rows = session.execute(
         text(
             "SELECT s.id AS score_result_id, s.scoring_run_id, s.application_id, a.stage,"
+            "  a.version AS application_version,"
             "  s.technical_score, s.soft_skills_score, s.experience_score,"
             "  s.total_score, s.must_have_coverage, s.must_have_detail, s.rubric_grades,"
             "  s.cv_document_id,"
@@ -2138,6 +2183,7 @@ class _PostgresCampaignBackend:
 
     def __init__(self, started_monotonic: float) -> None:
         self.started_monotonic = started_monotonic
+        self.decision_error: _DecisionError | None = None
 
     @staticmethod
     def _ids(
@@ -2395,6 +2441,7 @@ class _PostgresCampaignBackend:
                     "rank": rank,
                     "score_result_id": str(sr.score_result_id),
                     "scoring_run_id": str(sr.scoring_run_id),
+                    "application_version": int(sr.application_version),
                     "total_score": float(sr.total_score),
                     "must_have_coverage": float(sr.must_have_coverage),
                     "qualified": qualified,
@@ -2525,6 +2572,549 @@ class _PostgresCampaignBackend:
             )
         return proposal_count, None
 
+    def apply_decision(self, state: CampaignState, decision: Mapping[str, Any]) -> bool:
+        tenant_id, campaign_id, job_id, _, _ = self._ids(state)
+        try:
+            _apply_decision_sync(tenant_id, campaign_id, job_id, decision)
+        except _DecisionError as err:
+            self.decision_error = err
+            return False
+        return True
+
+
+def _apply_decision_sync(
+    tenant_id: uuid.UUID,
+    campaign_id: uuid.UUID,
+    job_id: uuid.UUID,
+    decision: Mapping[str, Any],
+) -> None:
+    """Apply an explicit Recruiter `APPROVE` or `REJECT` decision atomically under `USER`."""
+    action = str(decision.get("decision", "")).upper()
+    if action not in ("APPROVE", "REJECT"):
+        raise _DecisionError(status.HTTP_422_UNPROCESSABLE_CONTENT, "Unsupported decision")
+    actor_user_id = uuid.UUID(str(decision["actor_user_id"]))
+    ip = str(decision["ip"]) if decision.get("ip") else None
+
+    with tenant_session(tenant_id) as session:
+        # FOR NO KEY UPDATE is compatible with JobWriter's FOR KEY SHARE on the outer API
+        # session while still waiting on any concurrent archive transition (LockedJob FOR UPDATE).
+        job = session.execute(
+            text(
+                "SELECT id, status, criteria, criteria_confirmed_at,"
+                "  weight_technical, weight_soft_skills, weight_experience"
+                " FROM jobs WHERE id = :job_id FOR NO KEY UPDATE"
+            ),
+            {"job_id": job_id},
+        ).one_or_none()
+        if job is None:
+            raise _DecisionError(status.HTTP_404_NOT_FOUND, "Job not found")
+        if job.status == "ARCHIVED":
+            raise _DecisionError(
+                status.HTTP_409_CONFLICT,
+                {"code": "JOB_ARCHIVED", "message": "An archived Job is read-only"},
+            )
+
+        camp = session.execute(
+            text(
+                "SELECT id, status, created_by FROM campaigns"
+                " WHERE id = :campaign_id AND job_id = :job_id FOR UPDATE"
+            ),
+            {"campaign_id": campaign_id, "job_id": job_id},
+        ).one_or_none()
+        if camp is None:
+            raise _DecisionError(status.HTTP_404_NOT_FOUND, "Campaign not found")
+        if camp.status != "AWAITING_DECISION":
+            raise _DecisionError(
+                status.HTTP_409_CONFLICT,
+                {
+                    "code": "NOT_AWAITING_DECISION",
+                    "message": "The Campaign is not awaiting a Recruiter Decision",
+                },
+            )
+
+        proposals = session.execute(
+            text(
+                "SELECT id, kind, application_id, candidate_id, payload, accepted"
+                " FROM campaign_proposals"
+                " WHERE campaign_id = :campaign_id"
+                " ORDER BY id ASC FOR UPDATE"
+            ),
+            {"campaign_id": campaign_id},
+        ).all()
+
+        if action == "REJECT":
+            session.execute(
+                text(
+                    "UPDATE campaign_proposals SET accepted = false"
+                    " WHERE campaign_id = :campaign_id AND accepted IS NULL"
+                ),
+                {"campaign_id": campaign_id},
+            )
+            session.execute(
+                text(
+                    "UPDATE campaigns SET status = 'REJECTED', decided_by = :user_id,"
+                    "  finished_at = now(), updated_at = now()"
+                    " WHERE id = :campaign_id"
+                ),
+                {"campaign_id": campaign_id, "user_id": actor_user_id},
+            )
+            _append_event(
+                session,
+                tenant_id,
+                campaign_id,
+                "DECISION",
+                {"decision": "REJECT", "actor_user_id": str(actor_user_id)},
+            )
+            audit.record(
+                session,
+                actor_type="USER",
+                actor_user_id=actor_user_id,
+                campaign_id=campaign_id,
+                action="job.campaign_rejected",
+                entity_id=job_id,
+                before={"status": "AWAITING_DECISION"},
+                after={"campaign_id": str(campaign_id), "status": "REJECTED"},
+                ip=ip,
+            )
+            for notify_user_id in {actor_user_id, camp.created_by}:
+                _publish_status(
+                    session,
+                    notify_user_id,
+                    job_id=job_id,
+                    campaign_id=campaign_id,
+                    campaign_status="REJECTED",
+                    event_type="DECISION",
+                )
+            return
+
+        # APPROVE: validate selected proposals (default: all SHORTLIST + REDISCOVERY).
+        selectable = [p for p in proposals if p.kind in ("SHORTLIST", "REDISCOVERY")]
+        selectable_ids = {p.id for p in selectable}
+        raw_accepted = decision.get("accepted_proposal_ids")
+        if raw_accepted is None:
+            accepted_ids = set(selectable_ids)
+        else:
+            parsed_ids = [uuid.UUID(str(pid)) for pid in raw_accepted]
+            if not set(parsed_ids).issubset(selectable_ids):
+                raise _DecisionError(
+                    status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    {
+                        "code": "INVALID_PROPOSAL_IDS",
+                        "message": "One or more proposal IDs do not belong to this Checkpoint",
+                    },
+                )
+            accepted_ids = set(parsed_ids)
+
+        # 1. Confirm Agent-parsed Job criteria if still unconfirmed (under Recruiter USER).
+        criteria_confirmed = False
+        if job.criteria is not None and job.criteria_confirmed_at is None:
+            session.execute(
+                text(
+                    "UPDATE jobs SET criteria_confirmed_at = now(), criteria_verification = NULL,"
+                    "  updated_at = now()"
+                    " WHERE id = :job_id AND criteria IS NOT NULL AND criteria_confirmed_at IS NULL"
+                ),
+                {"job_id": job_id},
+            )
+            weights_pct = {
+                "technical": round(float(job.weight_technical) * 100),
+                "soft_skills": round(float(job.weight_soft_skills) * 100),
+                "experience": round(float(job.weight_experience) * 100),
+            }
+            audit.record(
+                session,
+                actor_type="USER",
+                actor_user_id=actor_user_id,
+                campaign_id=campaign_id,
+                action="job.criteria_confirmed",
+                entity_id=job_id,
+                before={"criteria_confirmed": False, "weights": weights_pct},
+                after={"criteria_confirmed": True, "weights": weights_pct},
+                ip=ip,
+            )
+            criteria_confirmed = True
+
+        # 2. Move selected SHORTLIST Applications to SHORTLISTED (skip already SHORTLISTED).
+        shortlist_expected_versions: dict[uuid.UUID, int | None] = {}
+        for p in proposals:
+            if p.kind == "SHORTLIST" and p.id in accepted_ids and p.application_id is not None:
+                raw_ver = (
+                    p.payload.get("application_version") if isinstance(p.payload, Mapping) else None
+                )
+                shortlist_expected_versions[p.application_id] = (
+                    int(raw_ver) if isinstance(raw_ver, int) else None
+                )
+        shortlisted_count = 0
+        already_shortlisted_count = 0
+        if shortlist_expected_versions:
+            unique_app_ids = list(shortlist_expected_versions)
+            app_rows = session.execute(
+                text(
+                    "SELECT id, stage, version FROM applications"
+                    " WHERE id = ANY(CAST(:ids AS uuid[])) AND job_id = :job_id"
+                    " ORDER BY id FOR UPDATE"
+                ),
+                {"ids": unique_app_ids, "job_id": job_id},
+            ).all()
+            if len(app_rows) != len(unique_app_ids):
+                raise _DecisionError(
+                    status.HTTP_409_CONFLICT,
+                    {
+                        "code": "APPLICATION_NOT_FOUND",
+                        "message": "One or more proposed Applications no longer exist",
+                    },
+                )
+            for app_row in app_rows:
+                if app_row.stage == "SHORTLISTED":
+                    already_shortlisted_count += 1
+                    continue
+                if app_row.stage in ("HIRED", "REJECTED"):
+                    raise _DecisionError(
+                        status.HTTP_409_CONFLICT,
+                        {
+                            "code": "INVALID_STAGE_TRANSITION",
+                            "message": f"Cannot move a {app_row.stage} Application to SHORTLISTED",
+                        },
+                    )
+                expected_ver = shortlist_expected_versions[app_row.id]
+                if expected_ver is not None and int(app_row.version) != expected_ver:
+                    raise _DecisionError(
+                        status.HTTP_409_CONFLICT,
+                        {
+                            "code": "STAGE_CONFLICT",
+                            "message": (
+                                "An Application changed stage since Checkpoint; review or revise"
+                            ),
+                        },
+                    )
+                moved = session.execute(
+                    text(
+                        "UPDATE applications SET stage = 'SHORTLISTED', version = version + 1,"
+                        "  updated_at = now()"
+                        " WHERE id = :id AND version = :version"
+                        " RETURNING id, old.stage AS from_stage, stage, version"
+                    ),
+                    {"id": app_row.id, "version": app_row.version},
+                ).one()
+                session.execute(
+                    text(
+                        "INSERT INTO application_stage_history ("
+                        "  tenant_id, application_id, from_stage, to_stage, changed_by, campaign_id"
+                        ") VALUES ("
+                        "  :tenant_id, :app_id, :from_stage, 'SHORTLISTED', :user_id, :campaign_id"
+                        ")"
+                    ),
+                    {
+                        "tenant_id": tenant_id,
+                        "app_id": moved.id,
+                        "from_stage": moved.from_stage,
+                        "user_id": actor_user_id,
+                        "campaign_id": campaign_id,
+                    },
+                )
+                audit.record(
+                    session,
+                    actor_type="USER",
+                    actor_user_id=actor_user_id,
+                    campaign_id=campaign_id,
+                    action="application.stage_changed",
+                    entity_id=moved.id,
+                    before={"stage": moved.from_stage},
+                    after={"stage": "SHORTLISTED"},
+                    ip=ip,
+                )
+                shortlisted_count += 1
+
+        # 3. Create SCREENING Applications (source=REDISCOVERY) & carry over rediscovery_scores.
+        rediscovery_cand_ids = [
+            p.candidate_id
+            for p in proposals
+            if p.kind == "REDISCOVERY" and p.id in accepted_ids and p.candidate_id is not None
+        ]
+        rediscovery_created: list[rediscovery.RediscoveryApplicationCreated] = []
+        if rediscovery_cand_ids:
+            unique_cand_ids = list(dict.fromkeys(rediscovery_cand_ids))
+            existing_ids = list(
+                session.scalars(
+                    text(
+                        "SELECT candidate_id FROM applications"
+                        " WHERE job_id = :job_id AND candidate_id = ANY(CAST(:ids AS uuid[]))"
+                    ),
+                    {"job_id": job_id, "ids": unique_cand_ids},
+                )
+            )
+            if existing_ids:
+                raise _DecisionError(
+                    status.HTTP_409_CONFLICT,
+                    {
+                        "code": "CANDIDATE_ALREADY_APPLIED",
+                        "message": (
+                            "One or more Candidates already have an Application for this Job"
+                        ),
+                    },
+                )
+            eligible_rows = session.execute(
+                text(
+                    "SELECT c.id AS candidate_id,"
+                    "  ("
+                    "    SELECT d.id FROM cv_documents d"
+                    "    WHERE d.candidate_id = c.id AND d.parse_status = 'PARSED'"
+                    "    ORDER BY d.created_at DESC, d.id DESC"
+                    "    LIMIT 1"
+                    "  ) AS cv_document_id"
+                    " FROM candidates c"
+                    " WHERE c.id = ANY(CAST(:ids AS uuid[]))"
+                    f"  AND {rediscovery._TALENT_POOL_ELIGIBLE}"
+                    " ORDER BY c.id FOR UPDATE OF c"
+                ),
+                {"ids": unique_cand_ids},
+            ).all()
+            cv_by_candidate = {
+                row.candidate_id: row.cv_document_id
+                for row in eligible_rows
+                if row.cv_document_id is not None
+            }
+            if len(cv_by_candidate) != len(unique_cand_ids):
+                raise _DecisionError(
+                    status.HTTP_409_CONFLICT,
+                    {
+                        "code": "CANDIDATE_NOT_ELIGIBLE",
+                        "message": "One or more Rediscovery Candidates are no longer eligible",
+                    },
+                )
+            try:
+                for cand_id in unique_cand_ids:
+                    cv_id = cv_by_candidate[cand_id]
+                    new_app_id: uuid.UUID = session.execute(
+                        text(
+                            "INSERT INTO applications ("
+                            "  tenant_id, job_id, candidate_id, cv_document_id, source, stage"
+                            ") VALUES ("
+                            "  :tenant_id, :job_id, :candidate_id, :cv_id,"
+                            "  'REDISCOVERY', 'SCREENING'"
+                            ") RETURNING id"
+                        ),
+                        {
+                            "tenant_id": tenant_id,
+                            "job_id": job_id,
+                            "candidate_id": cand_id,
+                            "cv_id": cv_id,
+                        },
+                    ).scalar_one()
+                    session.execute(
+                        text(
+                            "INSERT INTO application_stage_history ("
+                            "  tenant_id, application_id, from_stage, to_stage,"
+                            "  changed_by, campaign_id"
+                            ") VALUES ("
+                            "  :tenant_id, :app_id, NULL, 'SCREENING', :user_id, :campaign_id"
+                            ")"
+                        ),
+                        {
+                            "tenant_id": tenant_id,
+                            "app_id": new_app_id,
+                            "user_id": actor_user_id,
+                            "campaign_id": campaign_id,
+                        },
+                    )
+                    audit.record(
+                        session,
+                        actor_type="USER",
+                        actor_user_id=actor_user_id,
+                        campaign_id=campaign_id,
+                        action="application.created",
+                        entity_id=new_app_id,
+                        after={
+                            "source": "REDISCOVERY",
+                            "candidate_id": str(cand_id),
+                            "cv_document_id": str(cv_id),
+                            "stage": "SCREENING",
+                        },
+                        ip=ip,
+                    )
+                    rediscovery_created.append(
+                        rediscovery.RediscoveryApplicationCreated(
+                            application_id=new_app_id,
+                            candidate_id=cand_id,
+                            cv_document_id=cv_id,
+                            source="REDISCOVERY",
+                            stage="SCREENING",
+                        )
+                    )
+            except IntegrityError as exc:
+                raise _DecisionError(
+                    status.HTTP_409_CONFLICT,
+                    {
+                        "code": "CANDIDATE_ALREADY_APPLIED",
+                        "message": (
+                            "One or more Candidates already have an Application for this Job"
+                        ),
+                    },
+                ) from exc
+
+            session.execute(
+                text(
+                    "UPDATE candidates SET last_activity_at = now()"
+                    " WHERE id = ANY(CAST(:ids AS uuid[]))"
+                ),
+                {"ids": unique_cand_ids},
+            )
+            rediscovery.carry_over_rediscovery_scores_sync(
+                session,
+                tenant_id,
+                job_id,
+                actor_user_id,
+                rediscovery_created,
+                campaign_id=campaign_id,
+            )
+
+        # 4. Mark proposal outcomes, finalize Campaign APPROVED, event, Audit Log, and SSE.
+        session.execute(
+            text(
+                "UPDATE campaign_proposals"
+                " SET accepted = (id = ANY(CAST(:accepted_ids AS uuid[])))"
+                " WHERE campaign_id = :campaign_id"
+            ),
+            {"campaign_id": campaign_id, "accepted_ids": list(accepted_ids)},
+        )
+        session.execute(
+            text(
+                "UPDATE campaigns SET status = 'APPROVED', decided_by = :user_id,"
+                "  finished_at = now(), updated_at = now()"
+                " WHERE id = :campaign_id"
+            ),
+            {"campaign_id": campaign_id, "user_id": actor_user_id},
+        )
+        _append_event(
+            session,
+            tenant_id,
+            campaign_id,
+            "DECISION",
+            {
+                "decision": "APPROVE",
+                "actor_user_id": str(actor_user_id),
+                "accepted_proposal_count": len(accepted_ids),
+                "shortlisted_count": shortlisted_count,
+                "already_shortlisted_count": already_shortlisted_count,
+                "rediscovery_added_count": len(rediscovery_created),
+                "criteria_confirmed": criteria_confirmed,
+            },
+        )
+        audit.record(
+            session,
+            actor_type="USER",
+            actor_user_id=actor_user_id,
+            campaign_id=campaign_id,
+            action="job.campaign_approved",
+            entity_id=job_id,
+            before={"status": "AWAITING_DECISION"},
+            after={
+                "campaign_id": str(campaign_id),
+                "status": "APPROVED",
+                "accepted_proposal_count": len(accepted_ids),
+                "shortlisted_count": shortlisted_count,
+                "rediscovery_added_count": len(rediscovery_created),
+                "criteria_confirmed": criteria_confirmed,
+            },
+            ip=ip,
+        )
+        for notify_user_id in {actor_user_id, camp.created_by}:
+            _publish_status(
+                session,
+                notify_user_id,
+                job_id=job_id,
+                campaign_id=campaign_id,
+                campaign_status="APPROVED",
+                event_type="DECISION",
+            )
+
+
+def _resume_terminal_decision_sync(
+    tenant_id: uuid.UUID,
+    campaign_id: uuid.UUID,
+    job_id: uuid.UUID,
+    decision_payload: Mapping[str, Any],
+) -> None:
+    """Resume the LangGraph PostgreSQL checkpoint via `Command(resume=...)` for APPROVE/REJECT."""
+    backend = _PostgresCampaignBackend(time.monotonic())
+    builder = build_campaign_graph(backend)
+    config: dict[str, Any] = {"configurable": {"thread_id": str(campaign_id)}}
+    with PostgresSaver.from_conn_string(_psycopg_conn_string()) as checkpointer:
+        graph: Any = builder.compile(checkpointer=checkpointer)
+        existing = graph.get_state(config)
+        if existing.interrupts:
+            graph.invoke(Command(resume=dict(decision_payload)), config=config)
+            if backend.decision_error is not None:
+                raise backend.decision_error
+        else:
+            _apply_decision_sync(tenant_id, campaign_id, job_id, decision_payload)
+
+
+def expire_stale_checkpoints(session: Session) -> int:
+    """Expire `AWAITING_DECISION` Campaigns older than `CHECKPOINT_TTL` (14 days) as `REJECTED`.
+
+    Runs inside `sweep.tenant` (`@tenant_task`, Forced RLS). Never modifies ATS recruitment tables.
+    """
+    tenant_id: uuid.UUID = session.info["tenant_id"]
+    rows = session.execute(
+        text(
+            "SELECT id, job_id, created_by FROM campaigns"
+            " WHERE status = 'AWAITING_DECISION'"
+            "  AND checkpoint_at IS NOT NULL"
+            "  AND checkpoint_at < now() - :ttl"
+            " FOR UPDATE SKIP LOCKED"
+        ),
+        {"ttl": CHECKPOINT_TTL},
+    ).all()
+    for camp in rows:
+        session.execute(
+            text(
+                "UPDATE campaign_proposals SET accepted = false"
+                " WHERE campaign_id = :campaign_id AND accepted IS NULL"
+            ),
+            {"campaign_id": camp.id},
+        )
+        session.execute(
+            text(
+                "UPDATE campaigns SET status = 'REJECTED', finished_at = now(), updated_at = now()"
+                " WHERE id = :campaign_id"
+            ),
+            {"campaign_id": camp.id},
+        )
+        _append_event(
+            session,
+            tenant_id,
+            camp.id,
+            "DECISION",
+            {
+                "decision": "REJECT",
+                "reason": "CHECKPOINT_EXPIRED",
+                "expired_after_days": CHECKPOINT_TTL.days,
+            },
+        )
+        audit.record(
+            session,
+            actor_type="SYSTEM",
+            campaign_id=camp.id,
+            action="job.campaign_expired",
+            entity_id=camp.job_id,
+            before={"status": "AWAITING_DECISION"},
+            after={
+                "campaign_id": str(camp.id),
+                "status": "REJECTED",
+                "reason": "CHECKPOINT_EXPIRED",
+            },
+        )
+        _publish_status(
+            session,
+            camp.created_by,
+            job_id=camp.job_id,
+            campaign_id=camp.id,
+            campaign_status="REJECTED",
+            event_type="DECISION",
+        )
+    return len(rows)
+
 
 def _build_campaign_graph(started_monotonic: float) -> Any:
     return build_campaign_graph(_PostgresCampaignBackend(started_monotonic))
@@ -2535,13 +3125,14 @@ def _build_campaign_graph(started_monotonic: float) -> Any:
 # ---------------------------------------------------------------------------
 
 
-@tenant_task(
-    name="campaigns.run_campaign",
-    queue="agent",
-    max_retries=len(ai.RETRY_BACKOFF_SECONDS),
-)
-def run_campaign(tenant_id: uuid.UUID, session: Session, campaign_id: str) -> None:
-    """Execute a Campaign's Plan/Act/Reflect StateGraph up to Checkpoint on queue `agent`."""
+def _invoke_campaign_graph(
+    tenant_id: uuid.UUID,
+    session: Session,
+    campaign_id: str,
+    *,
+    decision: Mapping[str, Any] | None = None,
+) -> None:
+    """Shared worker body for `run_campaign` and `resume_campaign` on queue `agent`."""
     cid = uuid.UUID(campaign_id)
     row = session.execute(
         text(
@@ -2574,12 +3165,48 @@ def run_campaign(tenant_id: uuid.UUID, session: Session, campaign_id: str) -> No
     builder = _build_campaign_graph(started_monotonic)
     config: dict[str, Any] = {"configurable": {"thread_id": str(row.id)}}
     with PostgresSaver.from_conn_string(_psycopg_conn_string()) as checkpointer:
-        graph = builder.compile(checkpointer=checkpointer)
+        graph: Any = builder.compile(checkpointer=checkpointer)
         existing = graph.get_state(config)
-        if existing.next:
+        if existing.interrupts:
+            resume_payload = (
+                dict(decision)
+                if decision is not None
+                else {
+                    "decision": "REVISE",
+                    "brief": row.brief,
+                    "revision_count": int(row.revision_count),
+                }
+            )
+            graph.invoke(Command(resume=resume_payload), config=config)
+        elif existing.next:
             graph.invoke(None, config=config)
         else:
             graph.invoke(initial_state, config=config)
+
+
+@tenant_task(
+    name="campaigns.run_campaign",
+    queue="agent",
+    max_retries=len(ai.RETRY_BACKOFF_SECONDS),
+)
+def run_campaign(tenant_id: uuid.UUID, session: Session, campaign_id: str) -> None:
+    """Execute a Campaign's Plan/Act/Reflect StateGraph up to Checkpoint on queue `agent`."""
+    _invoke_campaign_graph(tenant_id, session, campaign_id)
+
+
+@tenant_task(
+    name="campaigns.resume_campaign",
+    queue="agent",
+    max_retries=len(ai.RETRY_BACKOFF_SECONDS),
+)
+def resume_campaign(
+    tenant_id: uuid.UUID,
+    session: Session,
+    campaign_id: str,
+    decision_json: str,
+) -> None:
+    """Resume a Campaign from its PostgreSQL LangGraph checkpoint via `Command(resume=...)`."""
+    _invoke_campaign_graph(tenant_id, session, campaign_id, decision=json.loads(decision_json))
 
 
 # ---------------------------------------------------------------------------
@@ -2884,6 +3511,32 @@ async def _load_campaign_detail(
     )
 
 
+async def _check_pre_enqueue_budget(db: AsyncSession, job_id: uuid.UUID) -> None:
+    """Verify configured models and monthly AI Budget before queueing a Campaign turn."""
+    job_meta = (
+        await db.execute(
+            text(
+                "SELECT criteria IS NULL AS needs_parse,"
+                "  (SELECT count(DISTINCT d.id) FROM applications a"
+                "    JOIN cv_documents d ON d.id = a.cv_document_id"
+                "    WHERE a.job_id = :job_id AND a.stage NOT IN ('HIRED', 'REJECTED')"
+                "      AND d.parse_status = 'PENDING') AS pending_cvs"
+                " FROM jobs WHERE id = :job_id"
+            ),
+            {"job_id": job_id},
+        )
+    ).one()
+    _validate_models_configured(
+        require_extraction=bool(job_meta.needs_parse or (job_meta.pending_cvs or 0) > 0)
+    )
+    planned_calls: dict[usage.FeatureName, int] = {"AGENT": 1}
+    if job_meta.needs_parse:
+        planned_calls["JOB_PARSE"] = 1
+    if (job_meta.pending_cvs or 0) > 0:
+        planned_calls["CV_PARSE"] = int(job_meta.pending_cvs)
+    await usage.check_budget(db, planned_calls)
+
+
 @router.post("/{job_id}/campaigns", status_code=status.HTTP_202_ACCEPTED)
 async def create_campaign(
     job_id: uuid.UUID,
@@ -2907,33 +3560,7 @@ async def create_campaign(
             {"code": "CAMPAIGN_ALREADY_ACTIVE", "message": "An active Campaign already exists"},
         )
 
-    job_meta = (
-        await auth.db.execute(
-            text(
-                "SELECT criteria IS NULL AS needs_parse,"
-                "  (SELECT count(DISTINCT d.id) FROM applications a"
-                "    JOIN cv_documents d ON d.id = a.cv_document_id"
-                "    WHERE a.job_id = :job_id AND a.stage NOT IN ('HIRED', 'REJECTED')"
-                "      AND d.parse_status = 'PENDING') AS pending_cvs,"
-                "  (SELECT count(*) FROM applications a"
-                "    WHERE a.job_id = :job_id AND a.stage NOT IN ('HIRED', 'REJECTED'))"
-                "    AS active_apps"
-                " FROM jobs WHERE id = :job_id"
-            ),
-            {"job_id": job_id},
-        )
-    ).one()
-
-    _validate_models_configured(
-        require_extraction=bool(job_meta.needs_parse or (job_meta.pending_cvs or 0) > 0)
-    )
-
-    planned_calls: dict[usage.FeatureName, int] = {"AGENT": 1}
-    if job_meta.needs_parse:
-        planned_calls["JOB_PARSE"] = 1
-    if (job_meta.pending_cvs or 0) > 0:
-        planned_calls["CV_PARSE"] = int(job_meta.pending_cvs)
-    await usage.check_budget(auth.db, planned_calls)
+    await _check_pre_enqueue_budget(auth.db, job_id)
 
     try:
         campaign_id: uuid.UUID = (
@@ -2979,6 +3606,68 @@ async def create_campaign(
     )
     outbox.enqueue_after_commit(auth.db, run_campaign, (str(auth.tenant_id), str(campaign_id)))
     return CampaignCreated(id=campaign_id, status="PLANNING")
+
+
+@router.get("/{job_id}/campaigns")
+async def list_campaigns(job_id: uuid.UUID, auth: JobReader) -> list[CampaignSummary]:
+    """List Campaigns for a Job newest-first so Recruiters and Reviewers can inspect history."""
+    rows = (
+        await auth.db.execute(
+            text(
+                "SELECT c.id, c.job_id, c.brief, c.target_count, c.status, c.escalation_reason,"
+                "  c.error_code, c.reflection_count, c.revision_count, c.cost_cap_usd,"
+                "  c.created_by, c.decided_by, c.created_at, c.checkpoint_at, c.finished_at,"
+                "  c.updated_at,"
+                "  COALESCE(("
+                "    SELECT SUM(u.cost_usd) FROM ai_usage_entries u"
+                "    WHERE (u.ref_type = 'campaign' AND u.ref_id = c.id)"
+                "      OR ("
+                "        u.ref_type = 'score_result'"
+                "        AND u.ref_id IN ("
+                "          SELECT s.id FROM score_results s"
+                "          JOIN scoring_runs r ON r.id = s.scoring_run_id"
+                "          WHERE r.campaign_id = c.id"
+                "        )"
+                "      )"
+                "      OR u.id IN ("
+                "        SELECT DISTINCT (u_id)::uuid"
+                "        FROM campaign_events e,"
+                "          jsonb_array_elements_text("
+                "            COALESCE(e.payload->'usage_entry_ids', CAST('[]' AS jsonb))"
+                "          ) AS u_id"
+                "        WHERE e.campaign_id = c.id"
+                "      )"
+                "  ), 0) AS total_cost_usd"
+                " FROM campaigns c"
+                " WHERE c.job_id = :job_id"
+                " ORDER BY c.created_at DESC, c.id DESC"
+                " LIMIT :limit"
+            ),
+            {"job_id": job_id, "limit": MAX_CAMPAIGN_HISTORY},
+        )
+    ).all()
+    return [
+        CampaignSummary(
+            id=row.id,
+            job_id=row.job_id,
+            brief=row.brief,
+            target_count=int(row.target_count),
+            status=row.status,
+            escalation_reason=row.escalation_reason,
+            error_code=row.error_code,
+            reflection_count=int(row.reflection_count),
+            revision_count=int(row.revision_count),
+            cost_cap_usd=float(row.cost_cap_usd),
+            total_cost_usd=float(row.total_cost_usd or 0),
+            created_by=row.created_by,
+            decided_by=row.decided_by,
+            created_at=row.created_at,
+            checkpoint_at=row.checkpoint_at,
+            finished_at=row.finished_at,
+            updated_at=row.updated_at,
+        )
+        for row in rows
+    ]
 
 
 @router.get("/{job_id}/campaigns/latest")
@@ -3044,4 +3733,166 @@ async def cancel_campaign(
             campaign_id=campaign_id,
             campaign_status="CANCELLED",
         )
+    return await _load_campaign_detail(auth.db, job_id, campaign_id, include_contact=True)
+
+
+@router.post("/{job_id}/campaigns/{campaign_id}/decision")
+async def decide_campaign(
+    job_id: uuid.UUID,
+    campaign_id: uuid.UUID,
+    body: CampaignDecisionRequest,
+    auth: JobWriter,
+) -> CampaignDetail:
+    """Submit a Recruiter Decision (`APPROVE` / `REVISE` / `REJECT`) at a Campaign Checkpoint."""
+    if body.decision == "REVISE":
+        camp = (
+            await auth.db.execute(
+                text(
+                    "SELECT id, brief, status, revision_count, created_by FROM campaigns"
+                    " WHERE id = :campaign_id AND job_id = :job_id FOR UPDATE"
+                ),
+                {"campaign_id": campaign_id, "job_id": job_id},
+            )
+        ).one_or_none()
+        if camp is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Campaign not found")
+        if camp.status != "AWAITING_DECISION":
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                {
+                    "code": "NOT_AWAITING_DECISION",
+                    "message": "The Campaign is not awaiting a Recruiter Decision",
+                },
+            )
+        if int(camp.revision_count) >= MAX_REVISE_ROUNDS:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                {
+                    "code": "MAX_REVISIONS_REACHED",
+                    "message": f"Reached the maximum of {MAX_REVISE_ROUNDS} REVISE rounds",
+                },
+            )
+
+        await _check_pre_enqueue_budget(auth.db, job_id)
+
+        next_brief = body.brief if body.brief is not None else str(camp.brief)
+        brief_updated = body.brief is not None and body.brief != str(camp.brief)
+        next_revision = int(camp.revision_count) + 1
+
+        await auth.db.execute(
+            text(
+                "DELETE FROM campaign_proposals"
+                " WHERE campaign_id = :campaign_id AND accepted IS NULL"
+            ),
+            {"campaign_id": campaign_id},
+        )
+        await auth.db.execute(
+            text(
+                "UPDATE campaigns"
+                " SET brief = :brief, status = 'PLANNING', revision_count = :rev,"
+                "  reflection_count = 0, escalation_reason = NULL, error_code = NULL,"
+                "  checkpoint_at = NULL, attempts = 1, enqueued_at = now(), updated_at = now()"
+                " WHERE id = :campaign_id"
+            ),
+            {"campaign_id": campaign_id, "brief": next_brief, "rev": next_revision},
+        )
+        seq = await auth.db.scalar(
+            text("SELECT coalesce(max(seq), 0) + 1 FROM campaign_events WHERE campaign_id = :id"),
+            {"id": campaign_id},
+        )
+        assert seq is not None
+        await auth.db.execute(
+            text(
+                "INSERT INTO campaign_events (tenant_id, campaign_id, seq, type, payload)"
+                " VALUES (:tenant_id, :campaign_id, :seq, 'DECISION', CAST(:payload AS jsonb))"
+            ),
+            {
+                "tenant_id": auth.tenant_id,
+                "campaign_id": campaign_id,
+                "seq": int(seq),
+                "payload": json.dumps(
+                    {
+                        "decision": "REVISE",
+                        "actor_user_id": str(auth.user_id),
+                        "revision_count": next_revision,
+                        "brief_updated": brief_updated,
+                    }
+                ),
+            },
+        )
+        await audit.arecord(
+            auth.db,
+            actor_type="USER",
+            actor_user_id=auth.user_id,
+            campaign_id=campaign_id,
+            action="job.campaign_revised",
+            entity_id=job_id,
+            before={"status": "AWAITING_DECISION", "revision_count": int(camp.revision_count)},
+            after={
+                "campaign_id": str(campaign_id),
+                "status": "PLANNING",
+                "revision_count": next_revision,
+            },
+            ip=auth.ip,
+        )
+        for notify_user_id in {auth.user_id, camp.created_by}:
+            _publish_status(
+                auth.db.sync_session,
+                notify_user_id,
+                job_id=job_id,
+                campaign_id=campaign_id,
+                campaign_status="PLANNING",
+                event_type="DECISION",
+            )
+        resume_payload: dict[str, Any] = {
+            "decision": "REVISE",
+            "actor_user_id": str(auth.user_id),
+            "brief": next_brief,
+            "revision_count": next_revision,
+        }
+        outbox.enqueue_after_commit(
+            auth.db,
+            resume_campaign,
+            (str(auth.tenant_id), str(campaign_id), json.dumps(resume_payload)),
+        )
+        return await _load_campaign_detail(auth.db, job_id, campaign_id, include_contact=True)
+
+    # APPROVE / REJECT: JobWriter already verified non-ARCHIVED under FOR KEY SHARE;
+    # resume the PostgreSQL LangGraph checkpoint via `Command(resume=...)` atomically.
+    camp_status = await auth.db.scalar(
+        text("SELECT status FROM campaigns WHERE id = :campaign_id AND job_id = :job_id"),
+        {"campaign_id": campaign_id, "job_id": job_id},
+    )
+    if camp_status is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Campaign not found")
+    if camp_status != "AWAITING_DECISION":
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {
+                "code": "NOT_AWAITING_DECISION",
+                "message": "The Campaign is not awaiting a Recruiter Decision",
+            },
+        )
+
+    decision_payload: dict[str, Any] = {
+        "decision": body.decision,
+        "actor_user_id": str(auth.user_id),
+        "accepted_proposal_ids": (
+            [str(pid) for pid in body.accepted_proposal_ids]
+            if body.accepted_proposal_ids is not None
+            else None
+        ),
+        "ip": auth.ip,
+    }
+    try:
+        await asyncio.to_thread(
+            _resume_terminal_decision_sync,
+            auth.tenant_id,
+            campaign_id,
+            job_id,
+            decision_payload,
+        )
+    except _DecisionError as err:
+        raise HTTPException(err.status_code, err.detail) from err
+
     return await _load_campaign_detail(auth.db, job_id, campaign_id, include_contact=True)

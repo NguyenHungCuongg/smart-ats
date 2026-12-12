@@ -56,9 +56,10 @@ export default function JobPage({ params }: PageProps<"/jobs/[id]">) {
   const [version, setVersion] = useState(0);
   // Bumped whenever a Job action or SSE event should refresh the Activity Timeline.
   const [activityVersion, setActivityVersion] = useState(0);
-  // Bumped by sibling sections to keep Kanban Board and Scoring ranking Stages in sync.
+  // Bumped by sibling sections to keep Kanban Board, Scoring, and Rediscovery in sync.
   const [pipelineVersion, setPipelineVersion] = useState(0);
   const [scoringVersion, setScoringVersion] = useState(0);
+  const [rediscoveryVersion, setRediscoveryVersion] = useState(0);
   const [applications, setApplications] = useState(0);
 
   function updateJob(updated: Job) {
@@ -136,6 +137,7 @@ export default function JobPage({ params }: PageProps<"/jobs/[id]">) {
               <Rediscovery
                 job={job}
                 editable={editable}
+                syncVersion={rediscoveryVersion}
                 onActivity={() => setActivityVersion((v) => v + 1)}
                 onAdded={() => {
                   setPipelineVersion((v) => v + 1);
@@ -172,7 +174,9 @@ export default function JobPage({ params }: PageProps<"/jobs/[id]">) {
               onActivity={() => setActivityVersion((v) => v + 1)}
               onJobUpdated={() => {
                 setVersion((v) => v + 1);
+                setPipelineVersion((v) => v + 1);
                 setScoringVersion((v) => v + 1);
+                setRediscoveryVersion((v) => v + 1);
                 setActivityVersion((v) => v + 1);
               }}
             />
